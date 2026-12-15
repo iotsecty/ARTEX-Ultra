@@ -65,6 +65,26 @@ jobs:
       - name: Smoke test Linux amd64 binary
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: dist/artex-linux-amd64/artex -h
+      # 바이너리 SBOM(SPDX JSON). 실패하면 잡이 빨갛게 끝나 릴리스가 만들어지지 않는다.
+      # syft 는 Go 빌드 정보를 읽어 모듈 의존성을 카탈로그한다.
+      - name: Install syft
+        if: matrix.goos == 'linux'
+        uses: anchore/sbom-action/download-syft@v0
+      - name: Generate binary SBOM (SPDX)
+        if: matrix.goos == 'linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sbom
+          syft "file:${PWD}/dist/artex-${{ matrix.goos }}-${{ matrix.goarch }}/artex" \
+            -o "spdx-json=dist/sbom/artex-${{ matrix.goos }}-${{ matrix.goarch }}.spdx.json"
+          jq -e '.spdxVersion and (.packages | length > 0)' \
+            "dist/sbom/artex-${{ matrix.goos }}-${{ matrix.goarch }}.spdx.json" >/dev/null
+      - if: matrix.goos == 'linux'
+        name: Upload binary SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/sbom/*.spdx.json
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -76,36 +96,75 @@ jobs:
           name: bin-linux-${{ matrix.goarch }}
           path: dist/artex-linux-${{ matrix.goarch }}/artex
 
-  # ③ 모든 zip 을 모아 → GitHub Release 생성
+  # ③ 모든 zip 을 모아 → 체크섬·서명 → GitHub Release
+  #
+  # docker 잡(이미지 빌드·SBOM·cosign 서명)이 끝나야만 실행된다. 이미지 서명이나 SBOM
+  # 생성이 실패하면 docker 잡이 실패하고, 이 잡은 needs 에 걸려 아예 시작되지 않는다.
+  # 즉 "서명/SBOM 실패 = 릴리스 없음" 이 워크플로 구조로 강제된다.
   release:
-    needs: binaries
+    needs: [binaries, docker]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # Release 생성에 필요
+      id-token: write # cosign 키리스 서명(GitHub OIDC)
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: pkg-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sbom-*
+          merge-multiple: true
+          path: dist/sbom
       - name: Generate checksums
         working-directory: dist
         run: sha256sum -- *.zip > SHA256SUMS
+      - uses: sigstore/cosign-installer@v3
+      # 바이너리 배포 채널(zip + SHA256SUMS)도 서명해, 다운로드한 체크섬 파일이 이
+      # 워크플로가 만든 것임을 오프라인/제3자가 검증할 수 있게 한다.
+      - name: Sign checksums (keyless)
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          # cosign v3 는 서명·인증서를 하나의 bundle 파일로 묶는다(구 --output-signature/
+          # --output-certificate 는 제거됨). 검증도 --bundle 하나로 끝난다.
+          cosign sign-blob --yes --bundle SHA256SUMS.bundle SHA256SUMS
+      - name: Verify checksum signature (fail closed)
+        working-directory: dist
+        env:
+          COSIGN_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@refs/tags/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cosign verify-blob SHA256SUMS \
+            --bundle SHA256SUMS.bundle \
+            --certificate-identity "$COSIGN_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.zip
             dist/SHA256SUMS
+            dist/SHA256SUMS.bundle
+            dist/sbom/*.spdx.json
           generate_release_notes: true
 
   # ④ 다중 아키텍처 이미지 → GitHub Container Registry(ghcr.io) 에 push(binaries 가 빌드한 Linux 바이너리를
   #    재사용하고, 이미지에는 도구만 설치 + 바이너리만 배치; arm64 는 apt 계층만 에뮬레이션하면 되어 빌드가 훨씬 빠르다)
   #    로그인은 워크플로 기본 GITHUB_TOKEN 으로 하므로 별도 시크릿이 필요 없다. 상류 autumn27/artex(Docker Hub)는
   #    내려갔고 이 포크는 그 네임스페이스에 push 권한도 없어, 이 포크 소유의 ghcr 네임스페이스로 발행한다.
+  #
+  #    공급망 게이트: buildx attestation(provenance + SBOM) → syft SPDX SBOM(플랫폼별) →
+  #    cosign 키리스 서명·SBOM 증명 → 방금 만든 서명/증명을 즉시 재검증. 어느 단계든 실패하면
+  #    이 잡이 실패하고 release 잡(needs: docker)이 실행되지 않아 릴리스가 만들어지지 않는다.
   docker:
     needs: [binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write # cosign 키리스 서명/증명(GitHub OIDC)
     env:
       IMAGE_NAMESPACE: ghcr.io/jiwoochris/artex-global
     steps:
@@ -132,12 +191,80 @@ jobs:
           tags: |
             type=ref,event=tag
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - name: Build and push (provenance + SBOM attestations)
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # buildx 가 레지스트리에 붙이는 attestation. provenance 는 빌드 입력/컨텍스트를,
+          # sbom 은 buildkit 스캐너가 만든 패키지 목록을 서명된 attestation 으로 남긴다.
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Install syft
+        uses: anchore/sbom-action/download-syft@v0
+      # 사람이 읽고 검증할 수 있는 SPDX JSON 을 플랫폼별로 만든다. 패키지가 하나도 없으면
+      # (빌드 정보 파싱 실패 등) 빈 SBOM 을 배포하지 않도록 jq 로 검사해 잡을 실패시킨다.
+      - name: Generate per-platform image SBOM (SPDX)
+        env:
+          IMAGE: ${{ env.IMAGE_NAMESPACE }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/sbom
+          # 멀티아키텍처 인덱스에서 플랫폼별 매니페스트 다이제스트를 뽑아 각각 스캔한다.
+          manifest=$(docker buildx imagetools inspect "$IMAGE" --raw)
+          amd64=$(jq -r '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest' <<<"$manifest")
+          arm64=$(jq -r '.manifests[] | select(.platform.os=="linux" and .platform.architecture=="arm64") | .digest' <<<"$manifest")
+          test -n "$amd64"
+          test -n "$arm64"
+          for arch in amd64 arm64; do
+            if [ "$arch" = amd64 ]; then digest="$amd64"; else digest="$arm64"; fi
+            syft "${IMAGE_NAMESPACE}@${digest}" \
+              -o "spdx-json=dist/sbom/artex-image-linux-${arch}.spdx.json"
+            jq -e '.spdxVersion and (.packages | length > 0)' \
+              "dist/sbom/artex-image-linux-${arch}.spdx.json" >/dev/null
+          done
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image digest (keyless)
+        env:
+          IMAGE: ${{ env.IMAGE_NAMESPACE }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Attest SBOM (keyless)
+        env:
+          IMAGE: ${{ env.IMAGE_NAMESPACE }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            cosign attest --yes --type spdxjson \
+              --predicate "dist/sbom/artex-image-linux-${arch}.spdx.json" \
+              "$IMAGE"
+          done
+      # 방금 만든 서명·증명을 같은 실행에서 다시 검증한다. OIDC 신원을 이 워크플로의
+      # 태그 실행으로 고정하므로, 다른 워크플로/브랜치가 만든 서명은 통과하지 못한다.
+      - name: Verify signature and SBOM attestation (fail closed)
+        env:
+          IMAGE: ${{ env.IMAGE_NAMESPACE }}@${{ steps.build.outputs.digest }}
+          COSIGN_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@refs/tags/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cosign verify "$IMAGE" \
+            --certificate-identity "$COSIGN_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          cosign verify-attestation --type spdxjson "$IMAGE" \
+            --certificate-identity "$COSIGN_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Upload image SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-image
+          path: dist/sbom/*.spdx.json
+      - name: Summarize signed image digest
+        env:
+          IMAGE: ${{ env.IMAGE_NAMESPACE }}@${{ steps.build.outputs.digest }}
+        run: |
+          echo "cosign-signed image: ${IMAGE}" >> "$GITHUB_STEP_SUMMARY"

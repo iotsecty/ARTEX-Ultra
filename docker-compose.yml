@@ -17,6 +17,7 @@ services:
   artex:
     # 이 포크가 릴리스 태그(v*)마다 GitHub Container Registry 에 발행하는 이미지입니다
     # (.github/workflows/release.yml 의 docker 잡). 상류 autumn27/artex 는 Docker Hub 에서 내려갔습니다.
+    # 이미지 기본 사용자는 비루트(artex, UID/GID 1000)입니다.
     image: ghcr.io/jiwoochris/artex-global:${ARTEX_TAG:-latest}
     depends_on:
       postgres:
@@ -51,6 +52,15 @@ services:
     volumes:
       # 데이터 디렉터리(jwt.key, SQLite 등 포함)를 프로젝트 루트의 data/ 에 바인드합니다.
       # 호스트에서 바로 확인·백업할 수 있고, 컨테이너를 다시 만들어도 사라지지 않습니다.
+      #
+      # 컨테이너는 비루트(UID/GID 1000)로 실행되므로, 처음 만들 때 호스트 디렉터리 소유자를
+      # 맞춰 주세요. 예전 root 이미지로 만든 data/ 가 있으면 그대로는 쓰기 권한이 없습니다:
+      #   mkdir -p data && sudo chown -R 1000:1000 data
+      # 호스트 UID 가 1000 이 아니라면(예: 1001) 아래 user: 주석을 풀어 호스트 UID 로 실행하거나
+      #   sudo chown -R <uid>:<gid> data
+      # 로 소유자를 맞추세요. user: 를 바꾸면 /app 쓰기 권한이 없어져 화면의 원클릭 업데이트는
+      # 동작하지 않습니다(컨테이너 이미지 갱신은 docker compose pull 로 하면 됩니다).
+      # user: "${ARTEX_UID:-1000}:${ARTEX_GID:-1000}"
       - ./data:/app/data
       # 프로젝트 루트의 skills 를 컨테이너에 마운트합니다(이미지에 내장된 /app/skills 를 덮어씁니다).
       # skill 을 고치면 이미지를 다시 빌드할 필요 없이, 컨테이너가 호스트의 이 파일을 그대로 읽습니다.

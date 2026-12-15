@@ -12,14 +12,28 @@
 #   docker build -t artex:local .
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
+# 런타임 사용자/그룹 ID. 기본 1000 은 일반 리눅스 호스트 사용자와 같아, ./data 바인드
+# 마운트를 그대로 쓸 때 권한이 어긋날 확률이 가장 낮다. 호스트 UID 가 다르면 빌드 시
+# --build-arg ARTEX_UID=<uid> --build-arg ARTEX_GID=<gid> 로 맞출 수 있다.
+ARG ARTEX_UID=1000
+ARG ARTEX_GID=1000
 # 상용 도구: ripgrep / curl / vim 에 더해 recon 에 자주 쓰는 도구 묶음(필요에 따라 추가·삭제).
 # Node 는 NodeSource 에서 20.x 를 설치한다: bookworm 기본 apt nodejs 는 18 이고, Playwright 는 >=20 을 요구한다.
+# passwd 는 아래에서 useradd/groupadd 를 쓰기 위해 명시적으로 설치한다(slim 이미지 기본 포함을 가정하지 않는다).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
+      ca-certificates ripgrep curl wget vim git jq unzip passwd \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap bubblewrap \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
+# 비루트 실행 사용자. root 는 빌드 단계(apt/npm 설치)에만 쓰고, 런타임은 아래 USER 로 전환한다.
+RUN groupadd --gid "${ARTEX_GID}" artex \
+    && useradd --uid "${ARTEX_UID}" --gid "${ARTEX_GID}" \
+         --home-dir /home/artex --create-home --shell /usr/sbin/nologin artex
+# Playwright 브라우저를 사용자 홈 밖 고정 경로에 설치해, 비루트 사용자도 그대로 쓸 수 있게 한다.
+# (기본값인 /root/.cache/ms-playwright 는 비루트에서 읽을 수 없다.)
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    HOME=/home/artex
 # Playwright MCP 와 CLI 를 전역으로 미리 설치한다(런타임에 npx 로 네트워크 다운로드하지 않도록).
 # @playwright/mcp: browser MCP 는 `npx @playwright/mcp` 로 바로 실행한다(전역 설치 완료, -y/@latest 불필요).
 # @playwright/cli: playwright-cli 를 제공하며, 설치 후 --help 로 실행 가능 여부를 확인한다.
@@ -28,18 +42,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # 미리 컴파일한 해당 아키텍처 바이너리(dist/amd64/artex 또는 dist/arm64/artex)
-COPY dist/${TARGETARCH}/artex /app/artex
+# 파일 소유자를 런타임 사용자로 맞춘다: 화면의 원클릭 업데이트(selfupdate)는 바이너리 옆
+# 디렉터리에 artex.new/artex.old 를 만들고 rename 하므로 /app 쓰기 권한이 필요하다.
+COPY --chown=artex:artex dist/${TARGETARCH}/artex /app/artex
 # 감시 기동 스크립트: 프로세스 종료 후 종료 코드에 따라 다시 띄울지 결정하며, 화면의 원클릭 업데이트가 이 스크립트로 교체를 완료한다.
 # 이 스크립트는 동시에 SIGTERM 을 artex 로 전달하는 일도 맡는다: docker stop 은 신호를 PID 1 에만 보내므로,
 # 전달하지 않으면 artex 가 신호를 받지 못해 우아한 종료를 못 하고 10 초 뒤 SIGKILL 로 강제 종료된다.
-COPY start.sh /app/start.sh
-RUN chmod +x /app/artex /app/start.sh
-COPY skills/ /app/skills/
-# data/(SQLite + jwt.key) 영속화 지점
+COPY --chown=artex:artex start.sh /app/start.sh
+RUN chmod 0755 /app/artex /app/start.sh
+COPY --chown=artex:artex skills/ /app/skills/
+# data/(SQLite + jwt.key) 영속화 지점. 이미지 안에서 미리 만들고 소유권을 넘겨 두어야
+# 이름 있는 볼륨(named volume)이 이 소유권을 그대로 물려받는다. 호스트 바인드 마운트는
+# 호스트 디렉터리 소유자가 UID 1000 인지 확인해야 한다(MAINTAINING.md 10.3 참고).
+# /home/artex 도 함께 넘긴다: 위 npm 설치가 root 로 실행되며 HOME 아래에 캐시(.npm 등)를
+# 만들 수 있고, 그대로 두면 비루트 사용자가 npx 캐시에 쓰지 못한다.
+RUN mkdir -p /app/data && chown -R artex:artex /app /home/artex
 VOLUME ["/app/data"]
 EXPOSE 8787 8788
+# 컨테이너 기본 사용자: root 가 아닌 artex(기본 UID/GID 1000). 숫자로 적어 runAsNonRoot
+# 검사(Kubernetes 등)에서도 비루트임이 확인되게 한다.
+USER ${ARTEX_UID}:${ARTEX_GID}
 ENTRYPOINT ["/app/start.sh"]
 CMD ["-addr", ":8787", "-proxy", ":8788"]

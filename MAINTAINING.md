@@ -350,12 +350,18 @@ git push origin v0.3.15
 - **binaries.** 다섯 대상(linux amd64·arm64, darwin amd64·arm64, windows amd64)을 교차
   컴파일하고 대상마다 zip 으로 묶습니다. linux amd64 바이너리에는 `artex -h` 스모크 테스트를
   돌려 바이너리가 실제로 실행되는지 확인합니다.
-- **release.** 모든 zip 을 모아 `SHA256SUMS` 체크섬을 만들고, GitHub Release 를 생성해 zip 과
-  체크섬을 첨부합니다.
+- **release.** 모든 zip 을 모아 `SHA256SUMS` 체크섬을 만들고, 그 체크섬 파일을 `cosign sign-blob`
+  (키리스)로 서명해 `SHA256SUMS.bundle`(서명+인증서)을 만든 뒤, zip·체크섬·서명 번들·SBOM 을 GitHub
+  Release 에 첨부합니다. 이 잡은 `needs: [binaries, docker]` 이므로 **docker 잡(이미지 SBOM·서명)이
+  실패하면 Release 자체가 만들어지지 않습니다.**
 - **docker.** binaries 가 교차 컴파일한 linux 바이너리를 받아 멀티아키텍처(amd64·arm64) 이미지를
   빌드하고 GitHub Container Registry 의 `ghcr.io/jiwoochris/artex-global` 에 릴리스 태그와 `latest`
   로 올립니다. 로그인은 워크플로 기본 `GITHUB_TOKEN`(잡 권한 `packages: write`)으로 하므로 따로
-  둘 시크릿이 없습니다.
+  둘 시크릿이 없습니다. 이미지에는 buildx attestation(provenance `mode=max` + SBOM)이 붙고,
+  syft 가 플랫폼별 SPDX JSON SBOM 을 만든 뒤 cosign 이 이미지 **다이제스트**에 키리스 서명하고
+  SBOM 을 `spdxjson` 증명으로 첨부합니다. 마지막으로 같은 실행에서 `cosign verify` ·
+  `cosign verify-attestation` 으로 재검증하며, 이 중 어느 단계든 실패하면 잡이 실패합니다
+  (키리스 서명용 `id-token: write` 필요).
 
 ### 9.3 빌드 전제가 저장소 구조와 맞는가
 
@@ -407,3 +413,110 @@ docker run --rm -v "$PWD":/app -w /app \
 `dist/artex-linux-amd64/artex` 는 정적 링크된 ELF 이고, `-h` 를 주면 사용법을 출력한 뒤 종료
 코드 0 으로 끝납니다. 이것이 binaries 잡의 스모크 테스트가 확인하는 동작입니다. 빌드 산출물
 (`dist/`·`server/webui/dist/`)은 저장소에 커밋하지 않습니다(`.gitignore` 로 제외됩니다).
+
+---
+
+## 10. 공급망 검증과 롤백
+
+릴리스 파이프라인은 "서명·SBOM 이 없으면 배포도 없다"를 구조로 강제합니다. `release` 잡이
+`binaries` 와 `docker` 를 모두 `needs` 로 기다리므로, 이미지 빌드·SBOM 생성·서명·재검증 중
+하나라도 실패하면 GitHub Release 는 만들어지지 않습니다. 반대로 Release 가 보인다면 아래
+검증이 모두 통과한 산출물입니다.
+
+### 10.1 이미지 검증
+
+태그는 나중에 다른 다이제스트를 가리킬 수 있으므로 릴리스 노트에 적힌 **다이제스트**로
+검증합니다. 다이제스트는 Release 본문의 `cosign-signed image: ghcr.io/...@sha256:...` 줄이나
+아래 명령으로 확인합니다.
+
+```bash
+IMAGE=ghcr.io/jiwoochris/artex-global
+TAG=v0.3.15
+docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}'
+# → sha256:...
+DIGEST=sha256:...
+
+IDENTITY="https://github.com/iotsecty/ARTEX-Ultra/.github/workflows/release.yml@refs/tags/$TAG"
+
+# 1) 이미지 서명 검증(키리스: 인증서 신원·OIDC 발급자를 함께 고정)
+cosign verify "$IMAGE@$DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# 2) SBOM 증명 검증 + 내용 확인
+cosign verify-attestation --type spdxjson "$IMAGE@$DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign download attestation "$IMAGE@$DIGEST" \
+  | jq -r .payload | base64 -d | jq -r '.predicate.name'
+
+# 3) buildx 가 붙인 attestation 매니페스트 확인
+docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw | jq '.manifests[].platform'
+```
+
+SBOM 은 릴리스 자산(`artex-image-linux-amd64.spdx.json` 등)으로도 받을 수 있고, `syft`·`grype`
+같은 도구에 그대로 넣을 수 있습니다.
+
+### 10.2 바이너리 검증
+
+```bash
+gh release download v0.3.15 -R iotsecty/ARTEX-Ultra -p '*.zip' -p 'SHA256SUMS*'
+sha256sum -c SHA256SUMS
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.bundle \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+페이지의 원클릭 업데이트는 Release 의 `SHA256SUMS` 만 대조하고 서명은 검증하지 않습니다.
+`SHA256SUMS.bundle` 은 서명과 인증서를 함께 담은 파일로, 배포자나 사용자가 다운로드 후
+선택적으로 서명까지 확인하기 위한 자산입니다.
+
+### 10.3 비루트 실행과 데이터 권한
+
+이미지의 기본 사용자는 `USER 1000:1000`(artex)입니다. `docker-compose.yml` 의 `./data` 바인드
+마운트는 호스트 디렉터리 소유자를 맞춰야 합니다. 예전 root 이미지로 만든 `data/` 가 있으면
+업그레이드 전에 한 번 소유권을 바꿉니다.
+
+```bash
+mkdir -p data && sudo chown -R 1000:1000 data
+docker compose up -d
+docker compose exec artex id   # uid=1000(artex) gid=1000(artex) 확인
+```
+
+호스트 UID 가 1000 이 아니면 `docker-compose.yml` 의 `user:` 주석을 풀어 호스트 UID 로
+실행하거나 같은 방식으로 `data/` 소유자를 맞춥니다. `user:` 를 바꾸면 `/app` 쓰기 권한이
+없어져 화면의 원클릭 업데이트는 동작하지 않으므로, 그때는 이미지 태그 교체로 업그레이드합니다.
+
+알려진 제약:
+
+- 비루트에서는 raw socket 이 필요한 `nmap -sS` 같은 스캔이 실패할 수 있습니다. 컨테이너에
+  `NET_RAW` capability 를 주거나 `-sT`(connect scan)로 대체해야 할 수 있으며, hardened
+  오버레이의 `no-new-privileges:true` 와는 상충합니다. 배포 전 실제 타깃으로 확인하세요.
+- `docker-compose.hardened.yml` 의 `read_only: true` 는 `/app` 쓰기를 막으므로 컨테이너 안
+  원클릭 업데이트/롤백이 불가능합니다. 이미지 교체로만 업그레이드합니다.
+
+### 10.4 롤백
+
+- **이미지 롤백(권장).** 태그를 이전 릴리스로 고정합니다. `.env` 의 `ARTEX_TAG` 도 함께
+  바꿔 두어야 다음 `docker compose up -d` 에서 되돌아가지 않습니다.
+
+```bash
+ARTEX_TAG=v0.3.14 docker compose pull artex
+ARTEX_TAG=v0.3.14 docker compose up -d artex
+```
+
+- **업그레이드 전 스냅샷.** 스키마 마이그레이션은 기동 시 `db/schema.sql` 로 앞으로만
+  진행됩니다. 이전 이미지로 되돌려도 새 컬럼·인덱스는 남으므로, 다운그레이드가 필요할 수
+  있는 릴리스는 데이터를 먼저 백업합니다.
+
+```bash
+docker compose exec -T postgres pg_dump -U artex artex > "artex-$(date +%F).sql"
+sudo tar czf "data-$(date +%F).tgz" data
+```
+
+- **화면의 원클릭 롤백.** `selfupdate` 가 만든 `artex.old` 로 되돌리는 기능이며 컨테이너
+  쓰기 레이어에만 존재합니다. `docker compose up -d` 로 컨테이너를 다시 만들면 사라지므로,
+  Docker 배포에서는 이미지 태그 롤백을 정본으로 봅니다.
+- 롤백 후 `docker compose logs artex` 에서 스키마·인증 오류가 없는지, `/api/update/check` 의
+  버전 표시가 의도한 태그인지 확인합니다.

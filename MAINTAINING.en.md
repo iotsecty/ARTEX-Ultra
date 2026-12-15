@@ -376,12 +376,19 @@ The workflow is split into four jobs.
 - **binaries.** Cross-compiles five targets (linux amd64/arm64, darwin amd64/arm64, windows amd64) and
   packages a zip per target. On the linux amd64 binary it runs an `artex -h` smoke test to confirm the
   binary actually runs.
-- **release.** Gathers all zips, generates a `SHA256SUMS` checksum file, and creates a GitHub Release
-  with the zips and the checksum attached.
+- **release.** Gathers all zips, generates a `SHA256SUMS` checksum file, signs that file with
+  `cosign sign-blob` (keyless) to produce `SHA256SUMS.bundle` (signature + certificate), and creates a
+  GitHub Release with the zips, checksum, signature bundle, and SBOMs attached. This job declares
+  `needs: [binaries, docker]`, so **if the docker job (image SBOM/signing) fails, no GitHub Release
+  is created at all.**
 - **docker.** Takes the linux binaries cross-compiled by binaries, builds a multi-architecture
   (amd64/arm64) image, and pushes it to GitHub Container Registry as `ghcr.io/jiwoochris/artex-global`
   with the release tag and `latest`. It logs in with the workflow's built-in `GITHUB_TOKEN` (job
-  permission `packages: write`), so no extra secrets are needed.
+  permission `packages: write`), so no extra secrets are needed. buildx attaches attestations
+  (provenance `mode=max` and SBOM); syft produces per-platform SPDX JSON SBOMs; cosign keyless-signs
+  the image **digest** and attests the SBOM as an `spdxjson` predicate; finally the same run
+  re-verifies with `cosign verify` and `cosign verify-attestation`. Any failure in that chain fails
+  the job (keyless signing needs `id-token: write`).
 
 ### 9.3 Do the build assumptions match the repository structure
 
@@ -434,3 +441,110 @@ docker run --rm -v "$PWD":/app -w /app \
 with code 0. This is the behavior the binaries job's smoke test confirms. Build outputs
 (`dist/`, `server/webui/dist/`) are not committed to the repository (they are excluded by
 `.gitignore`).
+
+---
+
+## 10. Supply-chain verification and rollback
+
+The release pipeline enforces "no signature/SBOM, no release" structurally. The `release` job waits
+on both `binaries` and `docker` via `needs`, so if the image build, SBOM generation, signing, or
+re-verification fails, no GitHub Release is created. Conversely, if a Release exists, the artifacts
+below passed all of those checks.
+
+### 10.1 Verifying the image
+
+Tags can later point at a different digest, so verify by the **digest** recorded in the release
+notes. Find it in the Release body line `cosign-signed image: ghcr.io/...@sha256:...` or with the
+command below.
+
+```bash
+IMAGE=ghcr.io/jiwoochris/artex-global
+TAG=v0.3.15
+docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{.Manifest.Digest}}'
+# → sha256:...
+DIGEST=sha256:...
+
+IDENTITY="https://github.com/iotsecty/ARTEX-Ultra/.github/workflows/release.yml@refs/tags/$TAG"
+
+# 1) Verify the image signature (keyless: pin both certificate identity and OIDC issuer)
+cosign verify "$IMAGE@$DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# 2) Verify the SBOM attestation and inspect it
+cosign verify-attestation --type spdxjson "$IMAGE@$DIGEST" \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign download attestation "$IMAGE@$DIGEST" \
+  | jq -r .payload | base64 -d | jq -r '.predicate.name'
+
+# 3) Inspect the attestation manifests buildx attached
+docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw | jq '.manifests[].platform'
+```
+
+The SBOM is also attached to the release as assets (`artex-image-linux-amd64.spdx.json`, etc.) and
+can be fed directly to tools such as `syft` or `grype`.
+
+### 10.2 Verifying the binaries
+
+```bash
+gh release download v0.3.15 -R iotsecty/ARTEX-Ultra -p '*.zip' -p 'SHA256SUMS*'
+sha256sum -c SHA256SUMS
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.bundle \
+  --certificate-identity "$IDENTITY" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The in-page one-click update only compares against `SHA256SUMS` from the Release and does not verify
+the signature. `SHA256SUMS.bundle` holds the signature and certificate together, so a publisher or
+user can optionally verify the signature after downloading.
+
+### 10.3 Non-root execution and data permissions
+
+The image defaults to running as `USER 1000:1000` (artex). The `./data` bind mount in
+`docker-compose.yml` needs a host directory owned by a matching UID. If `data/` was created by an
+older root-based image, change ownership once before upgrading.
+
+```bash
+mkdir -p data && sudo chown -R 1000:1000 data
+docker compose up -d
+docker compose exec artex id   # confirm uid=1000(artex) gid=1000(artex)
+```
+
+If the host UID is not 1000, either uncomment `user:` in `docker-compose.yml` to run as the host UID
+or chown `data/` the same way. Changing `user:` removes write access to `/app`, which disables the
+in-page one-click update; in that case upgrade by switching image tags.
+
+Known limitations:
+
+- As a non-root user, scans that need raw sockets (e.g. `nmap -sS`) may fail. You may need to grant
+  the container `NET_RAW` or fall back to `-sT` (connect scan); note that this conflicts with
+  `no-new-privileges:true` in the hardened overlay. Verify against a real target before deployment.
+- `read_only: true` in `docker-compose.hardened.yml` makes `/app` read-only, so the in-container
+  one-click update/rollback cannot work. Upgrade by replacing the image only.
+
+### 10.4 Rollback
+
+- **Image rollback (recommended).** Pin the tag to the previous release. Also update `ARTEX_TAG` in
+  `.env`, otherwise the next `docker compose up -d` will move forward again.
+
+```bash
+ARTEX_TAG=v0.3.14 docker compose pull artex
+ARTEX_TAG=v0.3.14 docker compose up -d artex
+```
+
+- **Snapshot before upgrading.** Schema migrations run forward at startup via `db/schema.sql`.
+  Rolling back to an older image leaves newer columns/indexes in place, so back up data for any
+  release that might need a downgrade.
+
+```bash
+docker compose exec -T postgres pg_dump -U artex artex > "artex-$(date +%F).sql"
+sudo tar czf "data-$(date +%F).tgz" data
+```
+
+- **In-page one-click rollback.** This restores the `artex.old` created by `selfupdate` and lives only
+  in the container's writable layer. It disappears when the container is recreated with
+  `docker compose up -d`, so treat tag rollback as the source of truth for Docker deployments.
+- After a rollback, check `docker compose logs artex` for schema/auth errors and confirm
+  `/api/update/check` reports the intended tag.
