@@ -392,7 +392,10 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
+    -- 凭据：由应用层 security/secretbox 加密后写入（自描述 "enc:v1:<base64>"）。
+    -- 旧明文行仍可读取，并在下一次写入时自动重封；API 只回显 api_key_hint。
     api_key          TEXT,
+    -- 掩码提示（"…"+末 4 位），非凭据本身。
     api_key_hint     TEXT,
     rate_per_second  DOUBLE PRECISION NOT NULL DEFAULT 0,
     rate_per_minute  DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -862,6 +865,9 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     transport   TEXT NOT NULL CHECK (transport IN ('stdio','http','sse')),
     command     TEXT,
     args        JSONB NOT NULL DEFAULT '[]',
+    -- 环境变量/请求头值：非空值由应用层 security/secretbox 加密后写入
+    -- （"enc:v1:<base64>"），读取时解密；旧明文行在下一次写入时重封。
+    -- API 列表只返回掩码提示，不回显明文。
     env         JSONB NOT NULL DEFAULT '{}',
     url         TEXT,
     enabled     BOOLEAN NOT NULL DEFAULT true,

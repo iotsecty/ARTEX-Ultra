@@ -74,7 +74,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		{
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
 			want := idSet(mcpIDs)
-			all, _ := pg.ListMCP()
+			all, err := pg.ListMCP()
+			if err != nil {
+				// A credential that cannot be decrypted (wrong key / tampering) must
+				// not look like "no MCP configured" — say so in the log.
+				log.Printf("[mcp] reading the server list for agent %s failed: %v", a.Key, err)
+			}
 			for _, m := range all {
 				if !m.Enabled {
 					continue

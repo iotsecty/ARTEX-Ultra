@@ -924,7 +924,9 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	if ms == nil {
 		ms = []*db.MCPServer{}
 	}
-	writeJSON(w, 200, map[string]any{"servers": ms})
+	// Credentials in env/headers are stored encrypted; the UI only ever sees a
+	// masked hint. SaveMCP maps a hint echoed back unchanged onto the stored value.
+	writeJSON(w, 200, map[string]any{"servers": db.MaskedMCPServers(ms)})
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
