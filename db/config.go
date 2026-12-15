@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -816,24 +817,37 @@ type MCPServer struct {
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
 	Insecure  bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
-	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	// InsecureAck is the explicit opt-in that must accompany a false→true
+	// insecure transition. It is never serialized in API responses.
+	InsecureAck bool `json:"-"`
+	// Trust lifecycle (M-01). Registration metadata is operator-visible; the
+	// approval columns are written only by ApproveMCP/RejectMCP and the
+	// discovery path, never by the CRUD request body.
+	Source           string     `json:"source"`
+	License          string     `json:"license,omitempty"`
+	TrustLevel       string     `json:"trust_level"`
+	ApprovalStatus   string     `json:"approval_status"`
+	ApprovedBy       string     `json:"approved_by,omitempty"`
+	ApprovedAt       *time.Time `json:"approved_at,omitempty"`
+	ToolHash         string     `json:"tool_hash,omitempty"`
+	ApprovedToolHash string     `json:"approved_tool_hash,omitempty"`
+	ApprovalNote     string     `json:"approval_note,omitempty"`
+	Tools            []string   `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+	rows, err := d.Query(`SELECT ` + mcpServerCols + ` FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	var out []*MCPServer
 	for rows.Next() {
-		var m MCPServer
-		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+		m, err := scanMCPServer(rows)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
-		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
-		out = append(out, &m)
+		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -889,26 +903,37 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 	return out, rows.Err()
 }
 
-// SaveMCPTools replaces the cached tool list for a server (called after discovery).
-func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
-		return err
-	}
-	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+// SaveMCPTools (and its drift handling) lives in db/mcp_trust.go.
+
+// SaveMCP inserts or updates a server and enforces the trust lifecycle:
+// a new row starts pending, and a key configuration change on an existing row
+// revokes the current approval. Approval columns from the request body are
+// ignored; only ApproveMCP/RejectMCP write them.
+func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+	return d.saveMCP(m, false)
 }
 
-func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+// SaveMCPInternal writes a server change made by the system itself (for example
+// the browser MCP's recording-proxy args). It keeps the existing approval: the
+// operator approved the server's identity, not the system-managed transport
+// details.
+func (d *DB) SaveMCPInternal(m *MCPServer) (int64, error) {
+	return d.saveMCP(m, true)
+}
+
+func (d *DB) saveMCP(m *MCPServer, internal bool) (int64, error) {
+	if err := normalizeMCPTrustFields(m); err != nil {
+		return 0, err
+	}
+	// Normalize empty JSON before comparison and storage; the UI omits these
+	// fields for transports that do not use them, and "" vs "[]" must not look
+	// like a key configuration change.
+	if strings.TrimSpace(string(m.Args)) == "" {
+		m.Args = json.RawMessage(`[]`)
+	}
+	if strings.TrimSpace(string(m.Env)) == "" {
+		m.Env = json.RawMessage(`{}`)
+	}
 	args, env := string(m.Args), string(m.Env)
 	if args == "" {
 		args = "[]"
@@ -916,15 +941,66 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	if env == "" {
 		env = "{}"
 	}
-	if m.ID == 0 {
-		var id int64
-		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
-			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
-		return id, err
+
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
-		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
-	return m.ID, err
+	defer tx.Rollback()
+
+	if m.ID == 0 {
+		if !internal && m.Insecure && !m.InsecureAck {
+			return 0, ErrMCPInsecureConfirmationRequired
+		}
+		var id int64
+		err := tx.QueryRow(`INSERT INTO mcp_servers
+(name,transport,command,args,env,url,enabled,insecure,source,license,trust_level,approval_status)
+VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8,$9,$10,$11,$12) RETURNING id`,
+			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure,
+			m.Source, m.License, m.TrustLevel, MCPApprovalPending).Scan(&id)
+		if err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+		return id, nil
+	}
+
+	old, err := scanMCPServer(tx.QueryRow(`SELECT `+mcpServerCols+` FROM mcp_servers WHERE id=$1 FOR UPDATE`, m.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrMCPNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !internal && m.Insecure && !old.Insecure && !m.InsecureAck {
+		return 0, ErrMCPInsecureConfirmationRequired
+	}
+
+	if _, err := tx.Exec(`UPDATE mcp_servers
+SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,
+    source=$9,license=$10,trust_level=$11
+WHERE id=$12`,
+		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure,
+		m.Source, m.License, m.TrustLevel, m.ID); err != nil {
+		return 0, err
+	}
+
+	// A key config change invalidates the prior approval. System-internal writes
+	// are exempt because they are reconciled from server state, not user input.
+	if !internal && d.mcpKeyConfigChanged(old, m) && old.ApprovalStatus != MCPApprovalPending {
+		if _, err := tx.Exec(`UPDATE mcp_servers
+SET approval_status=$1, approved_by=NULL, approved_at=NULL,
+    approval_note='configuration changed; re-approval required'
+WHERE id=$2`, MCPApprovalPending, m.ID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return m.ID, nil
 }
 
 func (d *DB) DeleteMCP(id int64) error {

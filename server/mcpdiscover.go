@@ -9,6 +9,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/artex/security/sandbox"
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
@@ -80,25 +81,56 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	for _, t := range ts {
 		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
 	}
-	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
+	res, err := s.m.pg.SaveMCPTools(m.ID, tools)
+	if err != nil {
 		return err
+	}
+	if res.Drifted {
+		log.Printf("[mcp] %s tool manifest changed; approval reset to pending", m.Name)
+		auditTarget, _ := s.m.pg.GetMCP(m.ID)
+		if auditTarget == nil {
+			auditTarget = m
+		}
+		s.emitMCPAudit(ctx, true, "mcp.tool_drift", "system", auditTarget, audit.SeverityHigh,
+			map[string]any{"tool_hash": res.Hash, "previous_approved_tool_hash": m.ApprovedToolHash})
 	}
 	log.Printf("[mcp] from %s, discovered and cached %d tool(s)", m.Name, len(tools))
 	return nil
 }
 
-// discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none
-// yet (notably the seeded browser MCP on first run). Runs sequentially in one
-// goroutine so we never spawn many stdio servers (npx) at once, and never blocks
-// startup. Best-effort: a failure leaves the cache empty to retry next start.
+// discoverEmptyMCPsOnStartup fills the tool cache for any enabled, approved MCP
+// that has none yet (notably the seeded browser MCP on first run). Runs
+// sequentially in one goroutine so we never spawn many stdio servers (npx) at
+// once, and never blocks startup. Best-effort: a failure leaves the cache empty
+// to retry next start.
+//
+// Pending/rejected servers are deliberately skipped: connecting can execute a
+// stdio command, so an unapproved server must not be spawned automatically.
 func (s *Server) discoverEmptyMCPsOnStartup() {
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] auto-discovery at startup: failed to read the list: %v", err)
 		return
 	}
+	// M-01 migration baseline: grandfathered approved rows have a cached manifest
+	// but no hash. Capture it without connecting so later discoveries can detect
+	// drift. Pending rows are left for explicit review.
 	for _, m := range servers {
-		if !m.Enabled || len(m.Tools) > 0 {
+		if !m.Enabled || m.ApprovalStatus != db.MCPApprovalApproved || m.ToolHash != "" || len(m.Tools) == 0 {
+			continue
+		}
+		tools, terr := s.m.pg.MCPToolsDetailed(m.ID)
+		if terr != nil {
+			continue
+		}
+		if _, terr := s.m.pg.SaveMCPTools(m.ID, tools); terr != nil {
+			log.Printf("[mcp] baseline trust for %s failed: %v", m.Name, terr)
+		}
+	}
+	for _, m := range servers {
+		// Approved-but-unbaselined rows still need discovery; Runnable() is false
+		// for them by design, so gate this loop on the approval itself.
+		if !m.Enabled || m.ApprovalStatus != db.MCPApprovalApproved || len(m.Tools) > 0 {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)

@@ -763,7 +763,9 @@ func (m *Manager) syncBrowserMCPProxy() {
 	}
 	srv.Args = encodeJSON(args)
 	srv.Env = encodeJSON(env)
-	if _, err := m.pg.SaveMCP(srv); err != nil {
+	// System-managed proxy/CA reconciliation must not revoke an operator's MCP
+	// approval on every capture toggle.
+	if _, err := m.pg.SaveMCPInternal(srv); err != nil {
 		log.Printf("[mcp] browser proxy sync failed: %v", err)
 		return
 	}

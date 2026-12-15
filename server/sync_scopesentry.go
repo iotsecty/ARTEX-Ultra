@@ -34,6 +34,7 @@ const (
 const (
 	errSSDataSourceMissingFmt = "데이터 소스 %s 가 없습니다. 먼저 생성해 주세요"
 	errSSDataSourceNoURLFmt   = "데이터 소스 %s 에 URL 이 설정되지 않았습니다. 먼저 설정해 주세요"
+	errSSDataSourceTrustFmt   = "데이터 소스 %s 가 승인되지 않았습니다 (상태: %s). security_operator 승인 후 사용할 수 있습니다"
 	errSSListProjectsPrefix   = "list_projects_data 호출에 실패했습니다: "
 	errSSParseProjectsPrefix  = "프로젝트 목록을 해석하지 못했습니다: "
 	errSSListTasksPrefix      = "list_tasks 호출에 실패했습니다: "
@@ -77,6 +78,11 @@ func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error)
 	if m.URL == "" {
 		return nil, fmt.Errorf(trMsg(errSSDataSourceNoURLFmt), scopeSentryMCPName)
 	}
+	// M-01: this built-in consumer bypasses agent assembly, so it must apply the
+	// same trust gate explicitly. An unapproved or drifted data source is blocked.
+	if !m.Runnable() {
+		return nil, fmt.Errorf(trMsg(errSSDataSourceTrustFmt), m.Name, m.ApprovalStatus)
+	}
 	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 }
 
@@ -117,11 +123,19 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	resp["configured"] = configured
 	resp["enabled"] = m.Enabled
 	resp["url"] = m.URL
+	resp["trust_level"] = m.TrustLevel
+	resp["approval_status"] = m.ApprovalStatus
+	resp["approved_by"] = m.ApprovedBy
+	resp["approved_at"] = m.ApprovedAt
+	resp["approved"] = m.ApprovalStatus == db.MCPApprovalApproved
+	resp["runnable"] = m.Runnable()
+	resp["drift"] = m.ToolManifestDrift()
 	if m.Tools != nil {
 		resp["tools"] = m.Tools
 	}
-	// Light reachability probe only when it can actually connect.
-	if configured && m.Enabled {
+	// Light reachability probe only when it can actually connect. A pending server
+	// is probed neither here nor by the sync endpoints.
+	if configured && m.Runnable() {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
 		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure); cerr == nil {
@@ -175,12 +189,21 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	}
 	m.ID = id
 	// Best-effort tool discovery so the status card shows tools right away.
+	// Discovery does not approve the server: a new/changed data source stays
+	// pending until a security_operator approves its manifest.
 	if m.Enabled {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		_ = s.discoverAndCacheMCP(ctx, m)
 		cancel()
 	}
-	writeJSON(w, 200, map[string]any{"id": id, "enabled": m.Enabled})
+	saved, _ := pg.GetMCP(id)
+	resp := map[string]any{"id": id, "enabled": m.Enabled}
+	if saved != nil {
+		resp["approval_status"] = saved.ApprovalStatus
+		resp["runnable"] = saved.Runnable()
+		resp["drift"] = saved.ToolManifestDrift()
+	}
+	writeJSON(w, 200, resp)
 }
 
 // ---------- GET /api/sync/scopesentry/projects ----------

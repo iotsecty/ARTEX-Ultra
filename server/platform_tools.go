@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/audit"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -255,6 +256,9 @@ type mcpToolInput struct {
 	URL       string          `json:"url"`
 	Enabled   *bool           `json:"enabled"`
 	Insecure  *bool           `json:"insecure"`
+	// ConfirmInsecure must be true when turning insecure on. Kept separate from
+	// insecure so a stray `"insecure": true` cannot silently disable TLS checks.
+	ConfirmInsecure *bool `json:"confirm_insecure"`
 }
 
 func mcpSchema(withID bool) map[string]any {
@@ -267,6 +271,10 @@ func mcpSchema(withID bool) map[string]any {
 		"url":       strParam("http/sse 的 URL"),
 		"enabled":   map[string]any{"type": "boolean", "description": "是否启用(默认 true)"},
 		"insecure":  map[string]any{"type": "boolean", "description": "http: 跳过 TLS 证书校验(自签证书时置 true, 默认 false)"},
+		"confirm_insecure": map[string]any{
+			"type":        "boolean",
+			"description": "insecure=true 时必须同时置 true，显式确认跳过 TLS 校验并写入审计",
+		},
 	}
 	required := []string{"name", "transport"}
 	if withID {
@@ -292,34 +300,64 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 }
 
 func (s *Server) toolCreateMCP() actool.CoreTool {
-	return wrTool("create_mcp", "创建一个 MCP 服务器(stdio/http/sse)。创建后其工具需按 agent 可见性授权。",
+	return wrTool("create_mcp", "创建一个 MCP 服务器(stdio/http/sse)。创建后先进入待审批状态，工具需按 agent 可见性授权且经 security_operator 审批后才会运行。",
 		mcpSchema(false),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			a.ID = 0
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport 必填"), nil
 			}
-			id, err := s.m.pg.SaveMCP(a.toDB())
+			if a.Insecure != nil && *a.Insecure && (a.ConfirmInsecure == nil || !*a.ConfirmInsecure) {
+				return actool.Errorf(errMCPInsecureConfirm), nil
+			}
+			m := a.toDB()
+			m.InsecureAck = m.Insecure
+			id, err := s.m.pg.SaveMCP(m)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
+			if m.Insecure {
+				if saved, _ := s.m.pg.GetMCP(id); saved != nil {
+					s.emitMCPAudit(ctx, true, "mcp.insecure_enabled", "agent", saved, audit.SeverityHigh,
+						map[string]any{"transport": m.Transport})
+				}
+			}
+			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s (pending security_operator approval)", id, a.Name)), nil
 		})
 }
 
 func (s *Server) toolUpdateMCP() actool.CoreTool {
-	return wrTool("update_mcp", "修改一个已有的 MCP 服务器(按 id)。",
+	return wrTool("update_mcp", "修改一个已有的 MCP 服务器(按 id)。关键配置变更会撤销审批并回到待审批状态。",
 		mcpSchema(true),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			if a.ID == 0 {
 				return actool.Errorf("id 必填"), nil
 			}
-			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
+			old, err := s.m.pg.GetMCP(a.ID)
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			if old == nil {
+				return actool.Errorf(errMCPNotFoundAPI), nil
+			}
+			insecureEnabled := a.Insecure != nil && *a.Insecure && !old.Insecure
+			if insecureEnabled && (a.ConfirmInsecure == nil || !*a.ConfirmInsecure) {
+				return actool.Errorf(errMCPInsecureConfirm), nil
+			}
+			m := a.toDB()
+			m.InsecureAck = a.Insecure != nil && *a.Insecure
+			if _, err := s.m.pg.SaveMCP(m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if insecureEnabled {
+				if saved, _ := s.m.pg.GetMCP(a.ID); saved != nil {
+					s.emitMCPAudit(ctx, true, "mcp.insecure_enabled", "agent", saved, audit.SeverityHigh,
+						map[string]any{"transport": m.Transport})
+				}
 			}
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
 		})

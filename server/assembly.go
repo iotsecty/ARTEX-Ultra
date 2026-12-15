@@ -76,7 +76,10 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			want := idSet(mcpIDs)
 			all, _ := pg.ListMCP()
 			for _, m := range all {
-				if !m.Enabled {
+				// M-01: enabled is not enough. A server must be approved by a
+				// security_operator and its discovered tools must still match the
+				// approved manifest; pending/rejected/drifted servers never run.
+				if !m.Enabled || !m.Runnable() {
 					continue
 				}
 				directVisible := want[m.ID]

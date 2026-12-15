@@ -25,6 +25,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -932,29 +933,79 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	var m db.MCPServer
-	if err := decode(r, &m); err != nil {
+	var req struct {
+		db.MCPServer
+		// Explicit opt-in for skipping TLS verification. Required when insecure
+		// transitions to true so a config import cannot silently weaken trust.
+		ConfirmInsecure bool `json:"confirm_insecure"`
+	}
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	isNew := m.ID == 0
-	id, err := pg.SaveMCP(&m)
+	if req.TrustLevel != "" && !db.ValidMCPTrustLevel(req.TrustLevel) {
+		writeErr(w, 400, "unknown trust_level: "+req.TrustLevel)
+		return
+	}
+	isNew := req.ID == 0
+	var old *db.MCPServer
+	if !isNew {
+		var err error
+		old, err = pg.GetMCP(req.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if old == nil {
+			writeErr(w, 404, errMCPNotFoundAPI)
+			return
+		}
+	}
+	insecureEnabled := req.Insecure && (old == nil || !old.Insecure)
+	if insecureEnabled && !req.ConfirmInsecure {
+		writeErr(w, 400, errMCPInsecureConfirm)
+		return
+	}
+	req.MCPServer.InsecureAck = req.ConfirmInsecure
+	id, err := pg.SaveMCP(&req.MCPServer)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	saved, _ := pg.GetMCP(id)
+	if saved == nil {
+		// Audit must not be lost to a read-back failure; the saved row is the
+		// source of truth, but the request still identifies the server.
+		saved = &req.MCPServer
+		saved.ID = id
+		saved.ApprovalStatus = db.MCPApprovalPending
+	}
+	if insecureEnabled {
+		s.emitMCPAudit(r.Context(), true, "mcp.insecure_enabled", securityActor(r), saved, audit.SeverityHigh,
+			map[string]any{"transport": req.Transport})
+	}
+	if old != nil && old.ApprovalStatus != db.MCPApprovalPending && saved.ApprovalStatus == db.MCPApprovalPending {
+		s.emitMCPAudit(r.Context(), true, "mcp.reapproval_required", securityActor(r), saved, audit.SeverityHigh,
+			map[string]any{"previous_status": old.ApprovalStatus})
+	}
 	// On initial add, auto-discover + cache the tool list so the UI shows it right
 	// away (bounded so a slow/broken server can't hang the request). Skipped on
 	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
-	if isNew && m.Enabled {
-		m.ID = id
+	// Discovery is an explicit inventory action and is allowed while pending; it
+	// does not make the server runnable.
+	if isNew && req.Enabled {
+		req.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
-		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] tool discovery failed after adding %s: %v", m.Name, derr)
+		if derr := s.discoverAndCacheMCP(ctx, &req.MCPServer); derr != nil {
+			log.Printf("[mcp] tool discovery failed after adding %s: %v", req.Name, derr)
 		}
 		cancel()
 	}
-	writeJSON(w, 200, map[string]any{"id": id})
+	resp := map[string]any{"id": id}
+	if saved, err := pg.GetMCP(id); err == nil && saved != nil {
+		resp["server"] = saved
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
@@ -1001,7 +1052,16 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
-	writeJSON(w, 200, map[string]any{"tools": tools})
+	saved, _ := pg.GetMCP(id)
+	resp := map[string]any{"tools": tools}
+	if saved != nil {
+		resp["approval_status"] = saved.ApprovalStatus
+		resp["drift"] = saved.ToolManifestDrift()
+		resp["runnable"] = saved.Runnable()
+		resp["tool_hash"] = saved.ToolHash
+		resp["approved_tool_hash"] = saved.ApprovedToolHash
+	}
+	writeJSON(w, 200, resp)
 }
 
 // pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.

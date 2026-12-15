@@ -96,6 +96,21 @@ func requiredPermission(r *http.Request) rolePerm {
 			return permSecurityWrite
 		}
 	}
+	// MCP server registration and trust decisions are security state. Reads stay
+	// open to every authenticated role; writes (including approve/reject) need the
+	// security_operator bucket. The trust columns themselves are only writable
+	// through the dedicated approve/reject endpoints.
+	if strings.HasPrefix(p, "/api/mcp") {
+		if read {
+			return permRead
+		}
+		return permSecurityWrite
+	}
+	// Configuring the ScopeSentry data source changes an MCP server's credentials,
+	// so it uses the same bucket. Running a sync remains an operator action.
+	if strings.HasPrefix(p, "/api/sync/scopesentry/datasource") && !read {
+		return permSecurityWrite
+	}
 	// Intercept/asset policies are security state too. Deciding an individual
 	// "ask" stays an operator action; editing the rule set does not.
 	if !read && (strings.HasPrefix(p, "/api/asset-intercept/") ||

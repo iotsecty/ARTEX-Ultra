@@ -866,6 +866,18 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     url         TEXT,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     insecure    BOOLEAN NOT NULL DEFAULT false,  -- http: 跳过 TLS 证书校验(自签证书场景, issue #108)
+    -- M-01 信任生命周期：登记来源、许可证、信任等级、审批状态与工具清单基线。
+    source             TEXT NOT NULL DEFAULT 'user',       -- user / agent / builtin / 外部 URL 等登记来源
+    license            TEXT NOT NULL DEFAULT '',           -- 服务器/工具包的许可证标识
+    trust_level        TEXT NOT NULL DEFAULT 'unverified'
+                       CHECK (trust_level IN ('unverified','community','verified','internal')),
+    approval_status    TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (approval_status IN ('pending','approved','rejected')),
+    approved_by        TEXT,                               -- 最近一次审批/拒绝的操作者
+    approved_at        TIMESTAMPTZ,
+    tool_hash          TEXT NOT NULL DEFAULT '',           -- 最近一次发现的工具清单哈希
+    approved_tool_hash TEXT NOT NULL DEFAULT '',           -- 首次批准时（或重新批准时）的工具清单哈希
+    approval_note      TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -876,6 +888,50 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- 旧库补列(schema.sql 每次启动都会 Exec)。
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+-- M-01 增量迁移：旧库补信任生命周期列。仅在 approval_status 首次出现时把存量服务器
+-- 标记为「迁移批准」，避免升级即中断既有部署；此后新登记/关键配置变更仍回到 pending。
+-- 该标记保留在 approved_by 中，审计可区分人工审批与迁移放行。
+DO $$
+DECLARE
+    had_approval BOOLEAN;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'mcp_servers' AND column_name = 'approval_status'
+    ) INTO had_approval;
+
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'user';
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS license TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS trust_level TEXT NOT NULL DEFAULT 'unverified';
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'pending';
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS approved_by TEXT;
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tool_hash TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS approved_tool_hash TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS approval_note TEXT NOT NULL DEFAULT '';
+
+    IF NOT had_approval THEN
+        UPDATE mcp_servers
+           SET approval_status = 'approved',
+               approved_by = 'system:legacy-migration',
+               approved_at = now(),
+               approval_note = 'grandfathered by M-01 migration; re-approval required after config change'
+         WHERE approval_status = 'pending';
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'mcp_servers'::regclass
+                   AND conname = 'mcp_servers_trust_level_check') THEN
+        ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_trust_level_check
+            CHECK (trust_level IN ('unverified','community','verified','internal'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'mcp_servers'::regclass
+                   AND conname = 'mcp_servers_approval_status_check') THEN
+        ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_approval_status_check
+            CHECK (approval_status IN ('pending','approved','rejected'));
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_mcp_approval_status ON mcp_servers(approval_status);
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
