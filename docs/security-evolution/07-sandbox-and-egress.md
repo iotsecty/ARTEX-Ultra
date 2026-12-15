@@ -32,7 +32,7 @@ Linux 后端使用 `bubblewrap`：从空 tmpfs 根开始，仅只读挂载运行
 
 | 控制 | 位置 | 行为 |
 |---|---|---|
-| 出站白名单 | `traffic/egress.go` + `sink.Request` | 强制模式下，代理在**建立连接前**返回 403；匹配精确主机、`.suffix`、CIDR、IP、`*`。覆盖 Bash（经 `HTTP_PROXY`）与 `WebFetch`（经记录代理）。 |
+| 出站白名单 | `traffic/egress.go` + `sink.Request` + `traffic/gate.go` | 强制模式下，代理在**建立连接前**返回 403；匹配精确主机、`.suffix`、CIDR、IP、`*`。HTTP 请求由 `sink.Request` 拦截；`CONNECT` 由代理端口前的 gate 在回复 `200 Connection Established` 之前按同一白名单拒绝（go-mitmproxy 的 `Request` 钩子不处理 `CONNECT`），并保留 `upstreamFor` 在拨号前兜底。覆盖 Bash（经 `HTTP_PROXY`）与 `WebFetch`（经记录代理）。 |
 | 出站拒绝留痕 | `server/manager.go` 的 `OnEgressBlock` | 每次拒绝写一条 `sec_policy_decisions`（tool=egress）与一条审计事件。 |
 | 搜索旁路封堵 | `guard.preToolUse` | 强制模式下，`web_search` 走独立出口、不经代理，因此直接拒绝，除非白名单为 `*`。 |
 | 主机逃逸信号 | `security/policy/assess.go` | `/var/run/docker.sock`、`/proc/1/root`、`/proc/*/environ`、`nsenter`、`mount --bind`、`chroot /` 单独命中即 critical → quarantine。 |

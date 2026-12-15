@@ -164,7 +164,19 @@ type Traffic struct {
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
+	// Only consulted outside enforce mode: see shouldInterceptHost.
 	pass sync.Map // hostname(string) -> struct{}
+	// passBlocked remembers hosts that could not fall back to transparent
+	// passthrough because enforcement is on, so the refusal is logged once.
+	passBlocked sync.Map // hostname(string) -> struct{}
+	// backendAddr is the loopback address the embedded go-mitmproxy listens on.
+	// Clients never reach it directly: the public listener is a gate that applies
+	// the outbound policy to CONNECT before a tunnel exists.
+	backendAddr string
+	// gateMu guards gateLn, the public listener, so Close can stop the accept
+	// loop and tests can discover the bound address when addr ended in :0.
+	gateMu sync.Mutex
+	gateLn net.Listener
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -240,8 +252,16 @@ func Open(dir, addr string) (*Traffic, error) {
 		return nil, err
 	}
 
+	// The embedded proxy listens on loopback; the configured address is held by
+	// the CONNECT gate in Start. A free port is reserved now because go-mitmproxy
+	// captures Opts.Addr when the proxy is constructed.
+	backendAddr, err := reserveLoopbackAddr()
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	p, err := mproxy.NewProxy(&mproxy.Options{
-		Addr:        addr,
+		Addr:        backendAddr,
 		SslInsecure: true,
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
@@ -249,6 +269,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	t.backendAddr = backendAddr
 	// Upstream selection. By default (no global egress proxy set) targets are
 	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
 	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
@@ -257,17 +278,35 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
-	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
-	// can't intercept without breaking (see maybePassthrough). Those are tunneled
-	// transparently so the request still reaches the target instead of being killed.
+	// A CONNECT on the transparent path also passes through here *before* any
+	// dial, which is the last line of defence for a tunnel that reached the proxy
+	// without passing the gate (e.g. pipelined onto a keep-alive connection).
+	p.SetUpstreamProxy(t.upstreamFor)
+	// CONNECT interception rule. In enforce mode there is no transparent
+	// passthrough: allowed hosts are always MITM'd (and recorded), refused hosts
+	// are sent to directTransfer where upstreamFor refuses the dial. Outside
+	// enforce mode the historical fail-open passthrough is kept.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		return t.shouldInterceptHost(req.Host)
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	return t, nil
+}
+
+// reserveLoopbackAddr returns a loopback address that is free right now. The
+// port is closed immediately; Start rebinds it through go-mitmproxy, which owns
+// its own listener.
+func reserveLoopbackAddr() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		return "", err
+	}
+	return addr, nil
 }
 
 // initIndex applies the schema on a single pinned connection. Pinning is what
@@ -394,8 +433,90 @@ func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
 }
 
-// Start runs the proxy (blocking); run in a goroutine.
-func (t *Traffic) Start() error { return t.proxy.Start() }
+// Start runs the proxy (blocking); run in a goroutine. The embedded go-mitmproxy
+// is bound to loopback and the configured address is served by a gate: the
+// library replies "200 Connection Established" before it dials, so a CONNECT can
+// only be refused in front of it (see gateConn), not from an addon hook.
+func (t *Traffic) Start() error {
+	if t.proxy == nil || t.backendAddr == "" {
+		return errors.New("traffic: proxy is not initialized (use Open)")
+	}
+	if err := t.startEmbedded(); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", t.addr)
+	if err != nil {
+		return err
+	}
+	t.gateMu.Lock()
+	t.gateLn = ln
+	t.gateMu.Unlock()
+	defer ln.Close()
+	return t.serveGate(ln)
+}
+
+// startEmbedded starts go-mitmproxy on its loopback address and waits until it
+// accepts connections, so the gate never forwards to a listener that is not up.
+func (t *Traffic) startEmbedded() error {
+	errc := make(chan error, 1)
+	go func() { errc <- t.proxy.Start() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", t.backendAddr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		select {
+		case serr := <-errc:
+			if serr == nil {
+				serr = errors.New("stopped")
+			}
+			return fmt.Errorf("start embedded proxy: %w", serr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("embedded proxy did not start on %s: %w", t.backendAddr, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// listenAddr reports the address the gate is bound to ("" before Start).
+func (t *Traffic) listenAddr() string {
+	t.gateMu.Lock()
+	defer t.gateMu.Unlock()
+	if t.gateLn == nil {
+		return ""
+	}
+	return t.gateLn.Addr().String()
+}
+
+// upstreamFor selects the upstream proxy for a dial and refuses a CONNECT that
+// the outbound policy does not allow. It is called before the tunnel dial, so a
+// denied host is never reached even when the request bypassed the gate.
+func (t *Traffic) upstreamFor(req *http.Request) (*url.URL, error) {
+	if req != nil && req.Method == http.MethodConnect {
+		if err := t.refuseEgress(req.Host, req.Method, "CONNECT "+req.Host); err != nil {
+			return nil, err
+		}
+	}
+	return t.upstream.Load(), nil
+}
+
+// shouldInterceptHost reports whether a CONNECT for hostport is MITM'd. In
+// enforce mode transparent passthrough is disabled — refused hosts return false
+// (no tunnel is set up; upstreamFor refuses the dial) and allowed hosts are
+// always intercepted so the exchange is recorded. Outside enforce mode the
+// historical fail-open passthrough applies.
+func (t *Traffic) shouldInterceptHost(hostport string) bool {
+	host := hostOnly(hostport)
+	if pol := t.egress.Load(); pol != nil && pol.mode == EgressEnforce {
+		return pol.matcher.Allowed(host)
+	}
+	_, tunnel := t.pass.Load(host)
+	return !tunnel
+}
 
 // Close waits for background tree reclamation to finish before closing the
 // index, so shutdown never leaves a goroutine unlinking files out from under a
@@ -406,6 +527,12 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	// Unblock the gate's accept loop; serveGate treats this as a clean stop.
+	t.gateMu.Lock()
+	if t.gateLn != nil {
+		_ = t.gateLn.Close()
+	}
+	t.gateMu.Unlock()
 	t.reaping.Wait()
 	return t.db.Close()
 }
@@ -430,19 +557,16 @@ type sink struct {
 
 // Request enforces the outbound allowlist before any connection is attempted.
 // Setting f.Response here short-circuits the upstream dial inside go-mitmproxy.
+// CONNECT does not reach this hook — it is enforced by the gate and upstreamFor.
 func (s *sink) Request(f *mproxy.Flow) {
 	if f == nil || f.Request == nil || f.Request.URL == nil {
-		return
-	}
-	pol := s.t.egress.Load()
-	if pol == nil || pol.mode != EgressEnforce {
 		return
 	}
 	host := f.Request.URL.Hostname()
 	if host == "" {
 		host = f.Request.URL.Host
 	}
-	if pol.matcher.Allowed(host) {
+	if s.t.egressAllowed(host) {
 		return
 	}
 	f.Response = &mproxy.Response{
@@ -450,9 +574,7 @@ func (s *sink) Request(f *mproxy.Flow) {
 		Header:     http.Header{"Content-Type": {"application/json"}},
 		Body:       []byte(egressBlockBody(host)),
 	}
-	if fn := s.t.onEgressBlock.Load(); fn != nil {
-		(*fn)(host, f.Request.Method, f.Request.URL.String())
-	}
+	s.t.emitEgressBlock(host, f.Request.Method, f.Request.URL.String())
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -471,12 +593,20 @@ func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f,
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
 // simply down/filtered would fail without us too, and must stay MITM'd+recorded.
+// In enforce mode this fallback is disabled: a transparent tunnel would bypass
+// the allowlist and the recording path, so the request fails closed instead.
 func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if err == nil || f == nil || f.Request == nil || f.Request.URL == nil || !proxyCausedErr(err) {
 		return
 	}
 	host := f.Request.URL.Hostname()
 	if host == "" {
+		return
+	}
+	if pol := t.egress.Load(); pol != nil && pol.mode == EgressEnforce {
+		if _, logged := t.passBlocked.LoadOrStore(host, struct{}{}); !logged {
+			log.Printf("[traffic] MITM error with %s while egress is enforced, transparent passthrough disabled (fails closed instead of leaving the allowlist): %v", host, err)
+		}
 		return
 	}
 	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {

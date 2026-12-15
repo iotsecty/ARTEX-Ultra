@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -12,6 +13,10 @@ const (
 	EgressOff     = "off"
 	EgressEnforce = "enforce"
 )
+
+// errEgressDenied marks a refusal produced by the outbound policy, so CONNECT
+// error handling can tell a policy block apart from a genuine upstream failure.
+var errEgressDenied = errors.New("egress blocked by ARTEX platform policy")
 
 // egressMatcher decides whether a host may be reached. Matching rules:
 //
@@ -91,6 +96,34 @@ func (m *egressMatcher) Allowed(host string) bool {
 		}
 	}
 	return false
+}
+
+// egressAllowed reports whether hostport may be dialed. A missing policy, or a
+// policy in record-only mode, allows everything.
+func (t *Traffic) egressAllowed(hostport string) bool {
+	pol := t.egress.Load()
+	if pol == nil || pol.mode != EgressEnforce {
+		return true
+	}
+	return pol.matcher.Allowed(hostOnly(hostport))
+}
+
+// refuseEgress returns errEgressDenied when enforcement forbids hostport. The
+// refusal is reported through onEgressBlock (policy decision + audit event).
+func (t *Traffic) refuseEgress(hostport, method, target string) error {
+	if t.egressAllowed(hostport) {
+		return nil
+	}
+	host := hostOnly(hostport)
+	t.emitEgressBlock(host, method, target)
+	return fmt.Errorf("%w: %s", errEgressDenied, host)
+}
+
+// emitEgressBlock reports one refused host to the installed callback.
+func (t *Traffic) emitEgressBlock(host, method, target string) {
+	if fn := t.onEgressBlock.Load(); fn != nil {
+		(*fn)(host, method, target)
+	}
 }
 
 // egressBlockBody is deliberately explicit that the block comes from the platform,

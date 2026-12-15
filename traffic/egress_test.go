@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"net/url"
 	"testing"
 
@@ -73,6 +74,71 @@ func TestSinkDoesNotBlockWhenRecordingOnly(t *testing.T) {
 	s.Request(f)
 	if f.Response != nil {
 		t.Fatal("record-only mode blocked a request")
+	}
+}
+
+func TestRefuseEgressOnlyWhenEnforcing(t *testing.T) {
+	tr := &Traffic{}
+	tr.SetEgressPolicy(EgressEnforce, "example.com")
+	var blocked []string
+	tr.OnEgressBlock(func(host, method, target string) {
+		blocked = append(blocked, host+" "+method+" "+target)
+	})
+
+	// A host on the allowlist is dialed normally.
+	if err := tr.refuseEgress("example.com:443", "CONNECT", "CONNECT example.com:443"); err != nil {
+		t.Fatalf("allowed CONNECT refused: %v", err)
+	}
+	if len(blocked) != 0 {
+		t.Fatalf("callback fired for an allowed host: %v", blocked)
+	}
+
+	// A host outside the allowlist is refused with the policy sentinel and the
+	// refusal is reported once, with the CONNECT method and target.
+	err := tr.refuseEgress("evil.example:443", "CONNECT", "CONNECT evil.example:443")
+	if !errors.Is(err, errEgressDenied) {
+		t.Fatalf("refuseEgress err = %v, want errEgressDenied", err)
+	}
+	if len(blocked) != 1 || blocked[0] != "evil.example CONNECT CONNECT evil.example:443" {
+		t.Fatalf("block callback=%v", blocked)
+	}
+
+	// Record-only mode does not refuse anything.
+	tr.SetEgressPolicy(EgressOff, "")
+	if err := tr.refuseEgress("evil.example:443", "CONNECT", "CONNECT evil.example:443"); err != nil {
+		t.Fatalf("record-only mode refused: %v", err)
+	}
+}
+
+func TestEnforceModeDisablesPassthrough(t *testing.T) {
+	tr := &Traffic{}
+	tr.SetEgressPolicy(EgressEnforce, "example.com")
+	f := &mproxy.Flow{Request: &mproxy.Request{URL: &url.URL{Host: "example.com:443"}}}
+
+	// A proxy-caused error would normally flag the host for transparent
+	// passthrough; while enforcing that would leave the allowlist, so it must
+	// fail closed instead.
+	tr.maybePassthrough(f, errors.New("http2: server sent GOAWAY"))
+	if _, ok := tr.pass.Load("example.com"); ok {
+		t.Fatal("enforce mode must not enable transparent passthrough")
+	}
+
+	// Denied hosts are never intercepted (no tunnel is set up), allowed hosts are.
+	if tr.shouldInterceptHost("evil.example:443") {
+		t.Fatal("denied host must not be intercepted")
+	}
+	if !tr.shouldInterceptHost("example.com:443") {
+		t.Fatal("allowed host must be intercepted while enforcing")
+	}
+
+	// Record-only mode keeps the historical passthrough behaviour.
+	tr.SetEgressPolicy(EgressOff, "")
+	tr.maybePassthrough(f, errors.New("http2: server sent GOAWAY"))
+	if _, ok := tr.pass.Load("example.com"); !ok {
+		t.Fatal("record-only mode must still allow transparent passthrough")
+	}
+	if tr.shouldInterceptHost("example.com:443") {
+		t.Fatal("passthrough host must not be intercepted in record-only mode")
 	}
 }
 
