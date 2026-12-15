@@ -12,7 +12,7 @@ var OutputLanguage func() string
 
 // 서버가 훅을 배선하지 않은 경우(예: 에이전트 패키지 단독 테스트)의 기본 출력 언어.
 // 기본값은 한국어다(에이전트 패키지 단독 테스트의 폴백이며, 운영에서는 서버가 설정
-// 계층의 기본값인 영어로 OutputLanguage 훅을 배선한다). 영어·중국어·스페인어·일본어는 설정으로 전환한다.
+// 계층의 기본값인 중국어로 OutputLanguage 훅을 배선한다). 영어·한국어·스페인어·일본어는 설정으로 전환한다.
 const defaultOutputLang = "ko"
 
 // SupportedOutputLangs 는 전환할 수 있는 출력 언어 코드 목록이다.

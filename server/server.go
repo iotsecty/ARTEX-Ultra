@@ -307,7 +307,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		// Wire the user-facing output language. Precedence: the runtime setting a
 		// user picked in the UI (settings table) over the bootstrap default
-		// (config.Language() = ARTEX_LANG > config file > "ko"). Resolved once
+		// (config.Language() = ARTEX_LANG > config file > "zh"). Resolved once
 		// here and cached in s.outputLang; putSettings refreshes the cache, so a
 		// language change in the UI applies to the next agent turn without a
 		// restart. Both agent.OutputLanguage (langDirective + wrap-up
@@ -3496,7 +3496,7 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
-	// 사용자 대면 출력 언어: 런타임 설정값 > config.Language() 기본값(ARTEX_LANG·설정 파일·한국어).
+	// 사용자 대면 출력 언어: 런타임 설정값 > config.Language() 기본값(ARTEX_LANG·설정 파일·중국어).
 	outputLang := s.outputLanguage()
 	return map[string]any{
 		"output_language":          outputLang, // 사용자 대면 출력 언어(en/ko/zh/es/ja)

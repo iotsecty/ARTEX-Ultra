@@ -27,7 +27,7 @@ func trMsg(ko string) string {
 
 // loadOutputLanguage resolves the user-facing output language from the source of
 // truth: the runtime setting (settings table) over config.Language() (ARTEX_LANG >
-// config file > ko). Call it only to (re)fill the cache; it does a DB query and a
+// config file > zh). Call it only to (re)fill the cache; it does a DB query and a
 // config file read.
 func (s *Server) loadOutputLanguage() string {
 	if s.m != nil && s.m.pg != nil {
