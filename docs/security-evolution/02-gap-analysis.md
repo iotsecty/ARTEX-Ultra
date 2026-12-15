@@ -4,6 +4,8 @@
 - 图例：`existing` 已有且基本满足 / `partial` 有部分基础 / `missing` 无实现 / `unknown` 未能从代码确认。
 - 每条结论附真实文件路径（基于提交 `06b36d7`）。
 
+> **状态说明**：本文件是 Phase 0 的差距快照，表中的 `missing` / `partial` 只代表提交 `06b36d7` 时点。此后多项能力已交付（含 TAXII 拉取、MISP 导入、运行时风险护栏、行为审计、安全实验室、检测验证与签名发布），当前“已交付 / 已知限制”清单以 README 的 “What Ultra adds” 和根目录 CHANGELOG 为准；仍明确未交付的是厂商 SOC 连接器、多租户放开、联网的每任务沙箱与节点侧吊销（vendor SOC connectors、multi-tenant rollout、networked per-task sandboxing、node-side revocation）。
+
 ---
 
 ## 1. C01 — Security Intelligence Hub（情报中心）
@@ -90,7 +92,7 @@
 | 服务行为一致性 | missing | 无协议指纹/基线比对 |
 | 内容可信度（Agent 定向指令识别） | partial | 仅 judge 提示词层面的声明性防护（`intercept/prompt.go:75`），无检测器 |
 | 资源与供应链可信度 | missing | 无仓库/依赖可信度评估 |
-| 工具权限一致性（MCP 声明 vs 实际） | missing | MCP 注册无审批（`db/schema.sql:833 mcp_servers`）；客户端跳过 TLS 验证（`mcphttp/client.go:106`） |
+| 工具权限一致性（MCP 声明 vs 实际） | missing | MCP 注册无审批（`db/schema.sql:833 mcp_servers`）；客户端可显式跳过 TLS 验证（`insecure`，默认 `false`；`mcphttp/client.go:105`） |
 | 交互异常性（突然索要环境信息/凭据） | missing | 无行为序列分析 |
 | 情报关联（已知蜜罐/投毒包匹配） | missing | 依赖 C01，全部缺失 |
 | 任务语义一致性 | partial | `task_constraints` 表 + planner/worker 约束注入（`agent/constraints.go`、`db/schema.sql:287`）提供了"任务边界"的声明通道，可复用 |

@@ -5,6 +5,8 @@
 - 审计方式：只读源码审查（未运行服务、未执行外部仓库代码）。所有结论均标注真实文件路径；无法从代码确认的标 `unknown`。
 - 范围说明：按委托方要求，本次审计**不包含授权范围校验（RoE scope enforcement）**专题；相关现状仅作事实性记录，不做差距评价。
 
+> **状态说明**：本文件是 Phase 0 的只读审计快照。个别结论随后续实现变化已在对应条目就地更新（例如 MCP 的 TLS 证书校验已改为按服务器开关、默认校验证书）；当前“已交付 / 已知限制”清单以 README 与根目录 CHANGELOG 为准。
+
 ---
 
 ## 1. 系统概览
@@ -120,7 +122,7 @@ flowchart TB
 **状态：partial**
 
 - MCP 工具经统一 `mcp__server__tool` 命名接入（`mcphttp/client.go:36`），因此**同样经过 guard/intercept 前置拦截**。
-- 无 MCP 服务器可信登记/审批流：`mcp_servers` 表直接由用户配置即生效；无工具描述与实际行为的漂移检测；MCP 客户端 `InsecureSkipVerify: true`（`mcphttp/client.go:106,131`）——远程 MCP 服务器可伪造证书中间人。
+- 无 MCP 服务器可信登记/审批流：`mcp_servers` 表直接由用户配置即生效；无工具描述与实际行为的漂移检测；MCP 客户端按服务器配置决定是否跳过 TLS 证书校验（`insecure`，默认 `false`；`mcphttp/client.go:105,130`）——显式开启该选项的远程 MCP 仍可被伪造证书中间人。
 - 用户自定义工具（`server/customtool.go` 走 HTTP 执行）能力边界未审尽（unknown）。
 
 ### 2.8 供应链与依赖审查
@@ -182,7 +184,7 @@ flowchart TB
 2. **norma SDK 上游不可达**：核心运行时依赖（v0.4.4）无法从源仓库追踪 issue/安全修复；升级依赖 Go module 代理缓存。需要 ADR 决策：vendor、fork 还是替换。
 3. **凭据明文入库**：`llm_profiles.api_key`、`mcp_servers.env`。迁移到加密存储涉及密钥管理与升级路径（数据迁移风险）。
 4. **流量明文留痕**：`traffic/` 自述 no redaction，与任务书"敏感字段脱敏"直接冲突；改 redaction 会破坏现有取证完整性语义（取舍需 ADR）。
-5. **MCP 客户端跳过 TLS 验证**（`mcphttp/client.go:106,131`）：远程 MCP 可被中间人注入恶意工具描述/返回。
+5. **MCP 客户端可显式跳过 TLS 验证**（`mcphttp/client.go:105,130`，按服务器 `insecure` 开关，默认关闭）：开启 insecure 的远程 MCP 可被中间人注入恶意工具描述/返回。
 6. **多语言维护面**：用户可见文案有 en/ko/zh/es/ja 五语（`web/messages/`），新增安全功能的 UI 文案需五语同步，工作量不可忽略。
 7. **注释/提示词语言混杂**：代码注释与 agent 提示词为中英韩混杂（fork 的刻意决策，见 README）；安全规则的默认文案新增时需遵循同一 i18n 机制（`intercept/label_i18n.go` 等）。
 8. **无租户模型**：schema 以单管理员为中心，C01–C06 的 `tenant_id` 要求是侵入式改造。

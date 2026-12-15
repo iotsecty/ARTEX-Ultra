@@ -105,7 +105,7 @@ The honeypot target assessment was exercised against a real temporary PostgreSQL
 
 The full Go suite is not currently reported as fully green: the aggregate `server` package run has a background-task/`TempDir` cleanup race. Its six affected cases pass individually on both the change and its baseline, and the honeypot-focused tests and HTTP smoke test pass. This is tracked as test/runtime lifecycle debt, not silently ignored. A complete Docker image build and an end-to-end run against a real ArtexPot deployment remain unverified; the rule tests do not execute ArtexPot. See the [honeypot validation boundary](docs/security-evolution/10-honeypot-target-assessment.md#validation-boundary).
 
-Phase 0 also produced the current-state audit and gap analysis the rest of the program is sequenced against. Some later items remain tracked and are not claimed as shipped: TAXII pull, vendor SOC connectors, multi-tenant rollout, networked per-task sandboxing, and node-side revocation. See [`docs/security-evolution/02-gap-analysis.md`](docs/security-evolution/02-gap-analysis.md) for the current gap list.
+Phase 0 also produced the current-state audit and gap analysis the rest of the program is sequenced against. That analysis is a Phase 0 snapshot; TAXII pull has since shipped (see the scheduled-pull entry above). Items still tracked and not claimed as shipped: vendor SOC connectors, multi-tenant rollout, networked per-task sandboxing, and node-side revocation. See [`docs/security-evolution/02-gap-analysis.md`](docs/security-evolution/02-gap-analysis.md) for the Phase 0 baseline.
 
 ### Screens
 
