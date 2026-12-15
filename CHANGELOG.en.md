@@ -38,6 +38,7 @@ Known gaps are tracked rather than glossed over: per-task kernel-level sandboxin
 
 ### Localization (i18n)
 
+- **Default language is now Chinese.** A fresh install starts in Chinese: the web UI (`DEFAULT_LOCALE`), browser tab metadata, dates (`zh-CN`), agent-generated reports, summaries and chat replies, backend messages, and the sample config (`config.example.json`, `.env.example`) all default to `zh`. Explicit overrides keep working in the same order — `NEXT_PUBLIC_LOCALE` for the build-time UI language, and for output the runtime choice in Settings > `ARTEX_LANG` > config-file `language` > this default; users who already picked a language are unaffected. The agent-package standalone fallback (`agent.defaultOutputLang`) and the Korean golden tests stay as they are.
 - **Chinese UI strings completed.** Page-not-found, search, agent/skill navigation and token labels now render in Chinese instead of falling back to English, and the Chinese README gained an ARTEX Ultra overview plus the `NEXT_PUBLIC_LOCALE=zh` / `ARTEX_LANG=zh` recipe for a Chinese-first build.
 - **Server console logs and the startup banner are now always English,** regardless of the display language, and a test fails if a non-ASCII message enters a log call. Runtime values such as model-written text and target names are printed as they are.
 - **Built-in block rules, asset rule notes, and tool descriptions now follow the display language.** A value is translated only while it still matches its DB seed text, so user edits stay as written, and the text sent to the model is unchanged.
