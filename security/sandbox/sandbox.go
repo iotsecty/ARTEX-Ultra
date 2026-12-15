@@ -19,11 +19,16 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const ModeEnv = "ARTEX_TOOL_SANDBOX"
+const (
+	ModeEnv = "ARTEX_TOOL_SANDBOX"
+	// EgressEnv selects how a strict sandbox reaches the network. Only read
+	// together with ModeEnv=sandbox; "host" mode never widens egress.
+	EgressEnv = "ARTEX_SANDBOX_EGRESS"
+)
 
 // Mode is read at this configuration boundary; callers pass only validated
-// execution inputs inward. Strict isolation is opt-in until networked task
-// namespaces are available; "host" remains the compatible default.
+// execution inputs inward. Strict isolation is opt-in; "host" remains the
+// compatible default so existing networked command-line scanning keeps working.
 func Mode() string {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv(ModeEnv)), "sandbox") {
 		return "sandbox"
@@ -32,6 +37,35 @@ func Mode() string {
 }
 
 func Enabled() bool { return Mode() == "sandbox" }
+
+// EgressMode validates ARTEX_SANDBOX_EGRESS and returns "none" (default: the
+// strict namespace has no network at all) or "broker" (per-task network
+// namespace whose only exit is the local egress broker).
+//
+// A security-relevant setting is never silently ignored: asking for the broker
+// without the sandbox, or using an unknown value, is an error rather than a
+// quiet fallback to direct host egress.
+func EgressMode() (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(EgressEnv)))
+	switch raw {
+	case "", "none":
+		return "none", nil
+	case "broker":
+		if Mode() != "sandbox" {
+			return "", fmt.Errorf("%s=broker requires %s=sandbox; refusing to run because egress would bypass the broker", EgressEnv, ModeEnv)
+		}
+		return "broker", nil
+	default:
+		return "", fmt.Errorf("unsupported %s value %q (supported: none, broker)", EgressEnv, raw)
+	}
+}
+
+// BrokerEgress reports whether the strict sandbox routes egress through the
+// per-task broker. Invalid configuration reports false; Run still fails closed.
+func BrokerEgress() bool {
+	mode, err := EgressMode()
+	return err == nil && mode == "broker"
+}
 
 type Request struct {
 	WorkingDir string
@@ -46,13 +80,26 @@ type Request struct {
 // output; infrastructure and policy failures remain errors.
 func Run(ctx context.Context, req Request) (string, error) {
 	if !Enabled() {
+		// Host mode stays byte-for-byte compatible, but a leftover broker setting
+		// is surfaced instead of being ignored: the operator asked for egress
+		// control that this mode does not provide.
+		if _, err := EgressMode(); err != nil {
+			return "", err
+		}
 		return runHost(ctx, req)
+	}
+	egress, err := EgressMode()
+	if err != nil {
+		return "", err
 	}
 	if names := policy.SecretEnvNamesIn(req.Env); len(names) > 0 {
 		return "", fmt.Errorf("tool sandbox refuses secret environment variables: %s", strings.Join(names, ", "))
 	}
 	if runtime.GOOS != "linux" {
 		return "", errors.New("tool sandbox is unavailable on this platform; refusing host execution (Linux bubblewrap required, or explicitly set ARTEX_TOOL_SANDBOX=host)")
+	}
+	if egress == "broker" {
+		return runEgressBroker(ctx, req)
 	}
 	return runBubblewrap(ctx, req)
 }
@@ -74,7 +121,7 @@ func Tools() []actool.CoreTool {
 func bashTool() actool.CoreTool {
 	base := actool.NewBash()
 	return actool.Build(actool.Spec{
-		Name: "Bash", Description: base.Description() + " Runs synchronously in an isolated Linux namespace with no network; only the working directory is writable.", Prompt: base.Prompt(), Schema: base.InputSchema(),
+		Name: "Bash", Description: base.Description() + bashConfinementNote(), Prompt: base.Prompt(), Schema: base.InputSchema(),
 		Permissions: base.CheckPermissions,
 		Run: func(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var in struct {
@@ -116,6 +163,16 @@ func bashTool() actool.CoreTool {
 			return actool.Text(actool.Capture(tc, out)), nil
 		},
 	})
+}
+
+// bashConfinementNote tells the model what the active sandbox actually allows;
+// the broker mode is the only strict mode with a network path, and it is a proxy
+// path rather than a general-purpose one.
+func bashConfinementNote() string {
+	if BrokerEgress() {
+		return " Runs synchronously in a per-task Linux user/network namespace: only the working directory is writable and the only egress is the task egress broker exposed through HTTP_PROXY/HTTPS_PROXY/ALL_PROXY. Direct TCP/UDP/DNS from the namespace fails, and non-proxy-aware tools cannot reach the network."
+	}
+	return " Runs synchronously in an isolated Linux namespace with no network; only the working directory is writable."
 }
 
 func fileTool(base actool.CoreTool, field string) actool.CoreTool {

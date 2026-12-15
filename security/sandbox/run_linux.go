@@ -20,10 +20,27 @@ func runBubblewrap(ctx context.Context, req Request) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	argv, err := bubblewrapArgs(root, req)
+	argv, err := bubblewrapArgs(root, req, bwrapOptions{})
 	if err != nil {
 		return "", err
 	}
+	return runConfinement(ctx, argv, req)
+}
+
+// bwrapOptions are the differences between the two strict layouts. The default
+// (zero value) unshares the network namespace outright; shareNet keeps the
+// caller's network namespace, which is only used by the egress-broker path where
+// the caller already runs inside the per-task namespace.
+type bwrapOptions struct {
+	ShareNet bool
+	// ExtraBinds are absolute host paths mounted read-only at the same path
+	// inside the sandbox (the proxy CA bundle the environment already points at).
+	ExtraBinds []string
+}
+
+// runConfinement executes an already-built confinement argv and normalizes its
+// result: a non-zero command status is output, a failed start is an error.
+func runConfinement(ctx context.Context, argv []string, req Request) (string, error) {
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
@@ -42,7 +59,7 @@ func runBubblewrap(ctx context.Context, req Request) (string, error) {
 	cmd.Stdin = req.Stdin
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
-	err = cmd.Run()
+	err := cmd.Run()
 	if runCtx.Err() != nil {
 		return out.String(), fmt.Errorf("sandbox command did not terminate: %w", runCtx.Err())
 	}
@@ -56,7 +73,7 @@ func runBubblewrap(ctx context.Context, req Request) (string, error) {
 	return out.String(), nil
 }
 
-func bubblewrapArgs(root string, req Request) ([]string, error) {
+func bubblewrapArgs(root string, req Request, opts bwrapOptions) ([]string, error) {
 	path, err := exec.LookPath("bwrap")
 	if err != nil {
 		return nil, errors.New("tool sandbox requires bubblewrap (bwrap); refusing host execution")
@@ -79,6 +96,12 @@ func bubblewrapArgs(root string, req Request) ([]string, error) {
 		"--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", "C.UTF-8",
 		"--setenv", "PAGER", "cat", "--setenv", "GIT_PAGER", "cat", "--setenv", "SYSTEMD_PAGER", "cat", "--setenv", "DEBIAN_FRONTEND", "noninteractive",
 	}
+	if opts.ShareNet {
+		// --unshare-all is kept (user/pid/ipc/uts/cgroup namespaces) and only the
+		// network namespace is inherited: the caller is the per-task namespace
+		// owner with loopback configured.
+		args = append(args, "--share-net")
+	}
 	for i, entry := range req.Env {
 		name, value, ok := strings.Cut(entry, "=")
 		if !ok || name == "" {
@@ -95,6 +118,15 @@ func bubblewrapArgs(root string, req Request) ([]string, error) {
 		if _, statErr := os.Stat(path); statErr == nil {
 			args = append(args, "--ro-bind", path, path)
 		}
+	}
+	for _, path := range opts.ExtraBinds {
+		if !filepath.IsAbs(path) {
+			continue
+		}
+		if _, statErr := os.Stat(path); statErr != nil {
+			continue
+		}
+		args = append(args, "--ro-bind", path, path)
 	}
 	if len(req.Argv) > 0 && filepath.IsAbs(req.Argv[0]) && !hasSystemExecutablePrefix(req.Argv[0]) {
 		args = append(args, "--ro-bind", req.Argv[0], req.Argv[0])
