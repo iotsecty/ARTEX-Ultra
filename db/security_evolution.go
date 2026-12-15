@@ -587,10 +587,23 @@ func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, next
 		DefaultTenant).Scan(&version); err != nil {
 		return nil, err
 	}
+	revoked, err := d.revokedReleaseVersions()
+	if err != nil {
+		return nil, err
+	}
 	payload := release.Payload{
 		ProposalID: p.ID, FindingID: p.FindingID, Version: version,
 		ChangeSummary: p.ChangeSummary, TestPlan: p.TestPlan, RollbackPlan: p.RollbackPlan,
 		CreatedAt: createdAt.UTC().Format(time.RFC3339), NextPublicKey: nextPublicKey,
+		// A package is loadable for a bounded window. The expiry and the
+		// revocation list are part of the signed payload, so neither can be
+		// altered after signing; refreshing either means issuing a new package.
+		NotAfter:   createdAt.Add(release.DefaultValidity).UTC().Format(time.RFC3339),
+		MinVersion: 1,
+		// The sequence number tracks the package version, which is already
+		// monotonic, so a replayed older package always carries a lower list
+		// version and is refused by the node.
+		Revocation: &release.Revocation{Version: version, Revoked: revoked},
 	}
 	// Freeze the active rule bodies into the signed payload. Without this the
 	// package names a version but carries nothing a node could install.
@@ -652,6 +665,30 @@ WHERE tenant_id=$1 AND id=$2`, DefaultTenant, p.FindingID); err != nil {
 		return nil, err
 	}
 	return &pkg, nil
+}
+
+// revokedReleaseVersions lists every release that was rolled back. A rollback
+// is a revocation: the node must never accept that package again, even if a
+// stale copy is replayed. The list is cumulative, which is what lets a node
+// enforce that a newer revocation list is a superset of the previous one.
+func (d *DB) revokedReleaseVersions() ([]int, error) {
+	rows, err := d.Query(`
+SELECT version FROM sec_release_packages
+WHERE tenant_id=$1 AND status='rolled_back'
+ORDER BY version`, DefaultTenant)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int{}
+	for rows.Next() {
+		var version int
+		if err := rows.Scan(&version); err != nil {
+			return nil, err
+		}
+		out = append(out, version)
+	}
+	return out, rows.Err()
 }
 
 // activePolicySnapshots copies every enabled intercept rule. The release is a

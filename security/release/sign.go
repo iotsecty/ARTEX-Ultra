@@ -41,6 +41,29 @@ type Payload struct {
 	// it lets a node pin the successor before a rotation happens, so a later
 	// package is not rejected merely because the signing key changed.
 	NextPublicKey string `json:"next_public_key,omitempty"`
+	// NotAfter is the RFC3339 instant after which a node must refuse this
+	// package. Empty means the package carries no expiry; only packages signed
+	// before validity was introduced omit it, and the loader decides separately
+	// whether that legacy form is acceptable (see LoadOptions.AllowLegacy).
+	NotAfter string `json:"not_after,omitempty"`
+	// MinVersion is the oldest release version a node may load. A package whose
+	// own Version is below it is refused, so a controller can retire a range of
+	// old packages without naming each one in the revocation list.
+	MinVersion int `json:"min_version,omitempty"`
+	// Revocation is the signed revocation list carried by this package. Because
+	// it lives in the Payload, the existing Ed25519 signature already covers it;
+	// no second signature format is needed. Its sequence number is monotonic, so
+	// a node can refuse a replayed package that carries an older list.
+	Revocation *Revocation `json:"revocation,omitempty"`
+}
+
+// Revocation is the signed set of release versions that must never load again.
+// Version is a monotonic sequence: a node remembers the highest value it has
+// accepted and refuses a lower one. Revoked is cumulative, so a newer list is
+// always a superset of an older one.
+type Revocation struct {
+	Version int   `json:"version"`
+	Revoked []int `json:"revoked,omitempty"`
 }
 
 // RuleSnapshot is one immutable rule body at release time. A node writes these

@@ -64,13 +64,47 @@
 
 ```
 artex-release -package release-v3.json -dir /etc/artex/rules \
-  -keyring /etc/artex/trusted-keys                             # 验签 → 原子写入，并记录后继密钥
+  -keyring /etc/artex/trusted-keys                             # 验签 → 策略校验 → 原子写入，并记录后继密钥
 artex-release -package release-v3.json -verify \
   -trust <hex-public-key>                                      # 只验签，并固定签发者
+artex-release -package release-v3.json -status \
+  -state /etc/artex/.release-state.json                        # 只做撤销/有效期/最低版本检查，不写规则
 ```
 
 验签与哈希校验在**任何写入之前**完成；签名或哈希不匹配时目录保持原样、退出码非零。
 文件名由 `external_id` 白名单化，路径穿越（`../`）无法逃出目标目录。
+
+## V-01 节点侧撤销与有效期
+
+签名载荷新增三个字段，全部在既有 Ed25519 签名覆盖范围内，因此撤销列表天然被签名，
+不需要第二种签名格式：
+
+| 字段 | 含义 |
+|---|---|
+| `not_after` | RFC3339 失效时间；节点在该时刻之后拒绝加载 |
+| `min_version` | 允许加载的最低发布版本；低于它的包被拒绝 |
+| `revocation` | `{version, revoked}`：单调递增的序列号 + 累积撤销版本列表 |
+
+节点把已经接受过的最高包版本、包哈希、撤销列表序列号与集合写入
+`<dir>/.release-state.json`（可用 `-state` 覆盖，0600，原子写入）。加载时按固定顺序校验：
+
+1. 签名、包哈希（篡改即拒绝，且不写任何文件）；
+2. 缺少 `not_after` 或 `revocation` 的旧包默认拒绝（`-allow-legacy` 显式放行）；
+3. 过期、低于 `min_version`、自身版本在撤销列表中；
+4. 包版本低于已安装版本，或同版本但内容哈希不同（防重放/回滚）；
+5. 撤销列表序列号低于已记录值，或新列表不是旧列表的超集（防撤销列表回滚）。
+
+拒绝原因使用稳定代码（`expired` / `revoked` / `below-min-version` / `package-rollback` /
+`revocation-rollback` / `revocation-set-shrunk` / `legacy-package` / `verification-failed`）。
+每次 `-status` 与加载都会追加一条 JSONL 审计事件到 `<dir>/release-audit.jsonl`
+（可用 `-audit-log` 覆盖）；事件类型为 `policy.decision`，与平台安全时间线同构。
+发布端把回滚过的发布版本写进撤销列表，撤销列表序列号跟随发布版本单调递增，
+因此重放旧包会同时触发包版本与撤销列表两项回滚检查。
+
+旧包的兼容策略是明确的：`-verify` 仍只做密码学校验，旧包继续可验签；
+`-status` 与加载默认要求新字段，缺失时按 `legacy-package` 拒绝，操作者需显式
+`-allow-legacy` 才可按旧行为加载。库入口 `VerifyAndLoad` / `VerifyAndLoadWithTrust`
+保留旧的宽松行为，`VerifyAndLoadWithOptions` 是节点的严格路径。
 
 ## 测试
 
@@ -98,3 +132,11 @@ $ go test ./server -run 'TestRegressionGate|TestReleaseDiff|TestSecurityEvolutio
 - 验证回归要求"源运行之后有 completed 重跑"；它不判断重跑是否发生在补丁实际部署之后，
   这需要与外部变更系统对接。
 - 密钥轮换是**单密钥链**：节点必须事先固定公告的下一把密钥；没有多签或离线根密钥。
+- 撤销列表随发布包分发，没有独立的撤销公告通道：撤销某个已发布版本后，节点要在下一次
+  拉取到更高版本包时才会看到；撤销的及时性取决于发布节奏。
+- 发布包默认有效期为 90 天（`release.DefaultValidity`），目前是代码常量，尚未做成可配置项。
+- 节点防回滚状态与 JSONL 审计日志保存在本机文件，未接入数据库审计哈希链；两者需要
+  通过文件权限与备份策略保护。
+- 服务端 `rollback` 只是标记并返回上一个发布包；节点侧防回滚会拒绝更低的版本号。
+  因此真正的"回退到旧内容"必须重新签发一个版本号更高、内容为旧姿态的新包，
+  不能直接重放旧包。

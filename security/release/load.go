@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Package is the wire form a node receives. The signature covers Payload only;
@@ -40,6 +41,20 @@ type LoadResult struct {
 	PoliciesPath      string          `json:"policies_path,omitempty"`
 	AssetPoliciesPath string          `json:"asset_policies_path,omitempty"`
 	NextPublicKey     string          `json:"next_public_key,omitempty"`
+	NotAfter          string          `json:"not_after,omitempty"`
+	RevocationVersion int             `json:"revocation_version,omitempty"`
+	Decision          Status          `json:"decision"`
+}
+
+// LoadOptions controls the trusted-delivery checks the node applies in addition
+// to signature verification. StatePath enables anti-rollback; AllowLegacy is
+// off by default so a package that predates NotAfter/Revocation is refused
+// instead of silently skipping both controls.
+type LoadOptions struct {
+	Trusted     []string
+	StatePath   string
+	AllowLegacy bool
+	Now         time.Time
 }
 
 var safeFilePart = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -108,32 +123,69 @@ func verifyPackage(raw []byte) (Package, Payload, error) {
 // VerifyAndLoad validates a package and only then writes its rules into dir.
 // Verification happens entirely before the first write, so a forged or corrupt
 // package cannot leave a partially installed rule set behind.
+//
+// This entry point keeps the pre-V-01 behaviour: a package that carries no
+// NotAfter/Revocation fields is still loadable. Use VerifyAndLoadWithOptions
+// (which artex-release does) to apply the strict trusted-delivery policy.
 func VerifyAndLoad(raw []byte, dir string) (*LoadResult, error) {
-	return VerifyAndLoadWithTrust(raw, dir, nil)
+	return VerifyAndLoadWithOptions(raw, dir, LoadOptions{AllowLegacy: true})
 }
 
 // VerifyAndLoadWithTrust is VerifyAndLoad plus a pinned-key check. The
 // verification happens before the first write either way.
 func VerifyAndLoadWithTrust(raw []byte, dir string, trusted []string) (*LoadResult, error) {
+	return VerifyAndLoadWithOptions(raw, dir, LoadOptions{Trusted: trusted, AllowLegacy: true})
+}
+
+// VerifyAndLoadWithOptions is the strict node path. It verifies the signature,
+// then enforces expiry, minimum version, the signed revocation list and
+// anti-rollback against the persisted node state, and only then writes rules.
+func VerifyAndLoadWithOptions(raw []byte, dir string, opts LoadOptions) (*LoadResult, error) {
 	var (
 		payload Payload
 		err     error
 	)
-	if len(trusted) > 0 {
-		payload, err = VerifyPackageWithTrust(raw, trusted)
+	if len(opts.Trusted) > 0 {
+		payload, err = VerifyPackageWithTrust(raw, opts.Trusted)
 	} else {
 		payload, err = VerifyPackage(raw)
 	}
 	if err != nil {
-		return nil, err
+		return nil, &VerificationError{Err: err}
 	}
 	if dir == "" {
 		return nil, errors.New("release directory is required")
 	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	packageHash, err := Hash(payload)
+	if err != nil {
+		return nil, err
+	}
+	var state NodeState
+	if opts.StatePath != "" {
+		state, err = LoadNodeState(opts.StatePath)
+		if err != nil {
+			return nil, fmt.Errorf("read release state: %w", err)
+		}
+	}
+	decision := Evaluate(payload, state, EvaluateOptions{Now: now, AllowLegacy: opts.AllowLegacy})
+	decision.PackageHash = packageHash
+	if !decision.Accepted {
+		return nil, &RejectedError{Status: decision}
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create release directory: %w", err)
 	}
-	res := &LoadResult{Version: payload.Version, Rules: []InstalledRule{}, NextPublicKey: payload.NextPublicKey}
+	res := &LoadResult{
+		Version: payload.Version, Rules: []InstalledRule{}, NextPublicKey: payload.NextPublicKey,
+		NotAfter: payload.NotAfter, Decision: decision,
+	}
+	if payload.Revocation != nil {
+		res.RevocationVersion = payload.Revocation.Version
+	}
 	for _, rule := range payload.Rules {
 		if rule.Content == "" {
 			return nil, fmt.Errorf("rule %s has an empty body", rule.ExternalID)
@@ -172,12 +224,24 @@ func VerifyAndLoadWithTrust(raw []byte, dir string, trusted []string) (*LoadResu
 		res.AssetPoliciesPath = path
 		res.AssetPolicyCount = len(payload.AssetPolicies)
 	}
+	// Persist the anti-rollback memory only after every artifact is on disk. A
+	// failed write must not advance the state, or the node would refuse the same
+	// package on the next attempt.
+	if opts.StatePath != "" {
+		if err := SaveNodeState(opts.StatePath, AdvanceState(payload, packageHash, now)); err != nil {
+			return nil, fmt.Errorf("write release state: %w", err)
+		}
+	}
 	return res, nil
 }
 
 // writeFileAtomic writes via a temp file in the same directory and renames, so
 // a node that dies mid-write never leaves a half-written rule that looks valid.
 func writeFileAtomic(path string, content []byte) error {
+	return writeFileAtomicMode(path, content, 0o644)
+}
+
+func writeFileAtomicMode(path string, content []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".release-*")
 	if err != nil {
 		return err
@@ -195,7 +259,7 @@ func writeFileAtomic(path string, content []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, mode); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, path)
