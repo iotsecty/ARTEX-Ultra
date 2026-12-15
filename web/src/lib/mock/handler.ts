@@ -49,6 +49,7 @@ const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
+const mockMcpServers = structuredClone(D.mcpServers);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
 
@@ -2426,10 +2427,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { output: "(demo) This is an example of tool execution output.", is_error: false };
 
   // ── mcp ──
-  if (path === "/mcp" && m === "GET") return { servers: D.mcpServers };
-  if (path === "/mcp" && m === "POST") return { id: 3 };
+  if (path === "/mcp" && m === "GET") return { servers: mockMcpServers };
+  if (path === "/mcp" && m === "POST") return { id: Number(b.id) || 3 };
   if (seg[0] === "mcp" && seg[2] === "tools") return { tools: D.mcpToolsById[Number(seg[1])] ?? [] };
   if (seg[0] === "mcp" && seg[2] === "refresh") return { tools: D.mcpToolsById[Number(seg[1])] ?? [] };
+  if (seg[0] === "mcp" && seg[2] === "status") {
+    const server = mockMcpServers.find((x) => x.id === Number(seg[1]));
+    const toolCount = (D.mcpToolsById[Number(seg[1])] ?? []).length;
+    const drift = Boolean(
+      server?.tool_hash && server.approved_tool_hash && server.tool_hash !== server.approved_tool_hash,
+    );
+    return {
+      approval_status: server?.approval_status ?? "pending",
+      tool_hash: server?.tool_hash ?? "",
+      approved_tool_hash: server?.approved_tool_hash ?? "",
+      drift,
+      runnable: server?.approval_status === "approved" && !drift,
+      tool_count: toolCount,
+      tools: toolCount,
+    };
+  }
+  if (seg[0] === "mcp" && seg[2] === "approve") {
+    const server = mockMcpServers.find((x) => x.id === Number(seg[1]));
+    if (server) {
+      server.approval_status = "approved";
+      server.approved_by = "ARTEX";
+      server.approved_at = new Date().toISOString();
+      server.approved_tool_hash = server.tool_hash;
+    }
+    return { ok: true };
+  }
+  if (seg[0] === "mcp" && seg[2] === "reject") {
+    const server = mockMcpServers.find((x) => x.id === Number(seg[1]));
+    if (server) {
+      server.approval_status = "rejected";
+      server.approved_by = "ARTEX";
+      server.approved_at = new Date().toISOString();
+    }
+    return { ok: true };
+  }
   if (seg[0] === "mcp" && seg.length === 2 && m === "DELETE") return { deleted: Number(seg[1]) };
 
   // ── scopesentry（demo：未配置）──

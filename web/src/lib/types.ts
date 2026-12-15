@@ -1183,6 +1183,10 @@ export interface AgentDetail {
 }
 
 // ---- MCP ----
+// 审批状态：新登记或关键配置变更会回到 pending，未通过审批前不会运行。
+export type MCPApprovalStatus = "pending" | "approved" | "rejected";
+export type MCPTrustLevel = "unverified" | "community" | "verified" | "internal";
+
 export interface MCPServer {
   id: number;
   name: string;
@@ -1194,11 +1198,32 @@ export interface MCPServer {
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
   tools?: string[]; // mcp_tools_cache (names only, for the count)
+  // 信任生命周期（M-01）。后端返回；缺失时前端按 pending 处理。
+  source?: string; // 登记来源（包名、仓库或内部分发地址）
+  license?: string; // SPDX 标识或自由文本
+  trust_level?: MCPTrustLevel;
+  approval_status?: MCPApprovalStatus;
+  approved_by?: string;
+  approved_at?: string | null;
+  approval_note?: string;
+  tool_hash?: string;
+  approved_tool_hash?: string;
 }
 
 export interface MCPTool {
   name: string;
   description: string;
+}
+
+// GET /mcp/{id}/status — 审批时记录的哈希与当前发现工具的对比结果。
+export interface MCPStatus {
+  approval_status: MCPApprovalStatus;
+  tool_hash: string;
+  approved_tool_hash: string;
+  drift: boolean;
+  runnable: boolean;
+  tool_count?: number;
+  tools?: number;
 }
 
 // ---- Skills ----

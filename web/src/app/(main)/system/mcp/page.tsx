@@ -2,23 +2,38 @@
 
 import * as React from "react";
 
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { CheckIcon, PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
+import { MCPApprovalBadge, MCPTrustBadge, MCPTrustSummary } from "@/components/mcp-trust-summary";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useAgentLabels } from "@/lib/agent-i18n";
 import { api } from "@/lib/api";
-import type { Agent, MCPServer, MCPTool } from "@/lib/types";
+import { auth } from "@/lib/auth";
+import { approvalOf, canApproveMcp, canWriteMcp, hasToolDrift } from "@/lib/mcp-trust";
+import type { Agent, MCPServer, MCPStatus, MCPTool, MCPTrustLevel } from "@/lib/types";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -29,7 +44,11 @@ type FormState = {
   url: string;
   env: string;
   insecure: boolean;
+  source: string;
+  license: string;
+  trustLevel: MCPTrustLevel;
 };
+const TRUST_LEVELS: MCPTrustLevel[] = ["unverified", "community", "verified", "internal"];
 const emptyForm: FormState = {
   name: "",
   transport: "stdio",
@@ -38,6 +57,9 @@ const emptyForm: FormState = {
   url: "",
   env: "",
   insecure: false,
+  source: "",
+  license: "",
+  trustLevel: "unverified",
 };
 
 export default function MCPPage() {
@@ -47,6 +69,14 @@ export default function MCPPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
 
+  // 역할은 JWT 에서 읽는다. 읽기 전(undefined)에는 아무 동작도 허용하지 않아 깜빡임을 막는다.
+  const [role, setRole] = React.useState<string | null | undefined>(undefined);
+  React.useEffect(() => {
+    setRole(auth.getCurrentUser()?.role ?? null);
+  }, []);
+  const canWrite = canWriteMcp(role);
+  const canApprove = canApproveMcp(role);
+
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<MCPServer | null>(null); // null = add mode
   const [tab, setTab] = React.useState<"config" | "tools">("config");
@@ -54,7 +84,12 @@ export default function MCPPage() {
   const [saving, setSaving] = React.useState(false);
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
-  const [refreshing, setRefreshing] = React.useState(false);
+  const [refreshingId, setRefreshingId] = React.useState<number | null>(null);
+  const [actingId, setActingId] = React.useState<number | null>(null);
+  const [rejectTarget, setRejectTarget] = React.useState<MCPServer | null>(null);
+  const [insecureConfirmOpen, setInsecureConfirmOpen] = React.useState(false);
+  const [sheetStatus, setSheetStatus] = React.useState<MCPStatus | null>(null);
+  const [statusError, setStatusError] = React.useState("");
 
   const load = React.useCallback(() => {
     api
@@ -67,6 +102,8 @@ export default function MCPPage() {
       .mcpServers()
       .then((ss) => {
         setServers(ss);
+        // 편집 중이면 승인/해시 정보가 갱신된 최신 행으로 교체한다(저장 후 pending 복귀 반영).
+        setEditing((cur) => (cur ? (ss.find((s) => s.id === cur.id) ?? cur) : cur));
         ss.forEach((s) => {
           void api
             .resourceVisibility("mcp", s.id)
@@ -108,9 +145,12 @@ export default function MCPPage() {
   }
 
   function openAdd() {
+    if (!canWrite) return;
     setEditing(null);
     setForm(emptyForm);
     setTools([]);
+    setSheetStatus(null);
+    setStatusError("");
     setTab("config");
     setOpen(true);
   }
@@ -125,10 +165,16 @@ export default function MCPPage() {
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
+      source: s.source ?? "",
+      license: s.license ?? "",
+      trustLevel: s.trust_level ?? "unverified",
     });
+    setSheetStatus(null);
+    setStatusError("");
     setTab("config");
     setOpen(true);
     void loadTools(s.id);
+    void loadStatus(s.id);
   }
 
   async function loadTools(id: number) {
@@ -142,7 +188,18 @@ export default function MCPPage() {
     }
   }
 
+  async function loadStatus(id: number) {
+    try {
+      setSheetStatus(await api.mcpStatus(id));
+      setStatusError("");
+    } catch (e) {
+      setSheetStatus(null);
+      setStatusError((e as Error).message);
+    }
+  }
+
   async function saveForm() {
+    if (!canWrite) return;
     if (!form.name.trim()) {
       toast.error(t("errNoName"));
       return;
@@ -174,15 +231,22 @@ export default function MCPPage() {
               env: parseEnv(form.env),
               insecure: false,
             };
+      const id = editing?.id;
       await api.saveMcpServer({
-        ...(editing ? { id: editing.id } : {}),
+        ...(id ? { id } : {}),
         name: form.name.trim(),
         enabled: editing ? editing.enabled : true,
+        source: form.source.trim(),
+        license: form.license.trim(),
+        trust_level: form.trustLevel,
         ...base,
+        // insecure=true 는 위험 확인을 함께 보내야 백엔드가 등록을 허용한다.
+        ...(form.transport !== "stdio" && form.insecure ? { confirm_insecure: true } : {}),
       });
       toast.success(editing ? t("saved") : t("added"));
       if (!editing) setOpen(false);
       load();
+      if (id) void loadStatus(id);
     } catch (e) {
       toast.error(t("saveFailed", { msg: (e as Error).message }));
     } finally {
@@ -190,22 +254,41 @@ export default function MCPPage() {
     }
   }
 
-  async function refreshTools() {
-    if (!editing) return;
-    setRefreshing(true);
+  async function refreshDiscovery(s: MCPServer) {
+    if (!canWrite) return;
+    setRefreshingId(s.id);
     try {
-      const found = await api.refreshMcpServer(editing.id);
-      setTools(found);
+      const found = await api.refreshMcpServer(s.id);
       toast.success(t("foundTools", { count: found.length }));
+      if (editing?.id === s.id) setTools(found);
       load();
+      if (editing?.id === s.id) void loadStatus(s.id);
     } catch (e) {
       toast.error(t("refreshFailed", { msg: (e as Error).message }));
     } finally {
-      setRefreshing(false);
+      setRefreshingId(null);
+    }
+  }
+
+  async function decide(s: MCPServer, decision: "approve" | "reject") {
+    if (!canApprove) return;
+    setActingId(s.id);
+    try {
+      if (decision === "approve") await api.approveMcpServer(s.id);
+      else await api.rejectMcpServer(s.id);
+      toast.success(t(decision === "approve" ? "approvedToast" : "rejectedToast", { name: s.name }));
+      load();
+      if (editing?.id === s.id) void loadStatus(s.id);
+    } catch (e) {
+      toast.error(t(decision === "approve" ? "approveFailed" : "rejectFailed", { msg: (e as Error).message }));
+    } finally {
+      setActingId(null);
+      setRejectTarget(null);
     }
   }
 
   async function removeServer(s: MCPServer) {
+    if (!canWrite) return;
     try {
       await api.deleteMcpServer(s.id);
       toast.success(t("removed", { name: s.name }));
@@ -217,6 +300,7 @@ export default function MCPPage() {
   }
 
   async function toggleEnabled(s: MCPServer) {
+    if (!canWrite || approvalOf(s) !== "approved") return;
     try {
       await api.saveMcpServer({ ...s, enabled: !s.enabled });
       load();
@@ -226,6 +310,7 @@ export default function MCPPage() {
   }
 
   async function toggleVisibility(serverId: number, agentId: string, agentName: string) {
+    if (!canWrite) return;
     const on = (visibility[serverId] ?? []).includes(agentId);
     try {
       await api.toggleVisibility(agentId, "mcp", serverId, !on);
@@ -238,7 +323,7 @@ export default function MCPPage() {
 
   function renderForm() {
     return (
-      <div className="grid gap-4 py-4">
+      <fieldset disabled={!canWrite} className="grid gap-4 py-4">
         <div className="grid gap-2">
           <Label>{t("transport")}</Label>
           <div className="flex gap-2">
@@ -274,6 +359,42 @@ export default function MCPPage() {
             onChange={(e) => setF({ name: e.target.value })}
           />
         </div>
+        <div className="grid gap-2">
+          <Label htmlFor="m-source">{t("sourceLabel")}</Label>
+          <Input
+            id="m-source"
+            className="font-mono"
+            placeholder={t("sourcePlaceholder")}
+            value={form.source}
+            onChange={(e) => setF({ source: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-2">
+          <Label htmlFor="m-license">{t("licenseLabel")}</Label>
+          <Input
+            id="m-license"
+            placeholder={t("licensePlaceholder")}
+            value={form.license}
+            onChange={(e) => setF({ license: e.target.value })}
+          />
+        </div>
+        <div className="grid gap-2">
+          <Label htmlFor="m-trust">{t("trustLabel")}</Label>
+          <Select value={form.trustLevel} onValueChange={(v) => setF({ trustLevel: v as MCPTrustLevel })}>
+            <SelectTrigger id="m-trust">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                {TRUST_LEVELS.map((level) => (
+                  <SelectItem key={level} value={level}>
+                    {t(`trust${level.charAt(0).toUpperCase()}${level.slice(1)}`)}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </div>
         {form.transport === "stdio" ? (
           <>
             <div className="grid gap-2">
@@ -307,10 +428,15 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={form.insecure} onCheckedChange={(v) => setF({ insecure: v === true })} />
-              {t("insecureLabel")}
-            </label>
+            <div className="flex items-center gap-2">
+              <Switch
+                id="m-insecure"
+                checked={form.insecure}
+                onCheckedChange={(v) => (v ? setInsecureConfirmOpen(true) : setF({ insecure: false }))}
+              />
+              <Label htmlFor="m-insecure">{t("insecureLabel")}</Label>
+            </div>
+            {form.insecure ? <p className="text-destructive text-xs">{t("insecureRisk")}</p> : null}
           </div>
         )}
         <div className="grid gap-2">
@@ -323,7 +449,8 @@ export default function MCPPage() {
             onChange={(e) => setF({ env: e.target.value })}
           />
         </div>
-      </div>
+        {editing ? <p className="text-muted-foreground text-xs">{t("reapprovalHint")}</p> : null}
+      </fieldset>
     );
   }
 
@@ -332,8 +459,14 @@ export default function MCPPage() {
       <div className="flex flex-col gap-3 py-4">
         <div className="flex items-center justify-between">
           <span className="text-muted-foreground text-sm">{t("toolCount", { count: tools.length })}</span>
-          <Button size="sm" variant="outline" disabled={refreshing} onClick={refreshTools}>
-            <RefreshCwIcon className={refreshing ? "animate-spin" : ""} /> {t("refresh")}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!canWrite || !editing || refreshingId === editing.id}
+            title={!canWrite ? t("writeRequires") : undefined}
+            onClick={() => editing && void refreshDiscovery(editing)}
+          >
+            <RefreshCwIcon className={editing && refreshingId === editing.id ? "animate-spin" : ""} /> {t("refresh")}
           </Button>
         </div>
         {toolsLoading ? (
@@ -342,11 +475,11 @@ export default function MCPPage() {
           <p className="text-muted-foreground text-sm">{t("toolsEmpty")}</p>
         ) : (
           <div className="flex flex-col divide-y">
-            {tools.map((t) => (
-              <div key={t.name} className="py-2.5">
-                <code className="font-mono text-sm">{t.name}</code>
-                {t.description && (
-                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">{t.description}</p>
+            {tools.map((tool) => (
+              <div key={tool.name} className="py-2.5">
+                <code className="font-mono text-sm">{tool.name}</code>
+                {tool.description && (
+                  <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">{tool.description}</p>
                 )}
               </div>
             ))}
@@ -356,69 +489,135 @@ export default function MCPPage() {
     );
   }
 
+  function renderActions(s: MCPServer) {
+    const approval = approvalOf(s);
+    if (!canWrite && !(canApprove && approval === "pending")) return null;
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        {canApprove && approval === "pending" ? (
+          <>
+            <Button size="sm" disabled={actingId === s.id} onClick={() => void decide(s, "approve")}>
+              <CheckIcon data-icon="inline-start" /> {t("approve")}
+            </Button>
+            <Button size="sm" variant="destructive" disabled={actingId === s.id} onClick={() => setRejectTarget(s)}>
+              <XIcon data-icon="inline-start" /> {t("reject")}
+            </Button>
+          </>
+        ) : null}
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!canWrite || refreshingId === s.id}
+          title={!canWrite ? t("writeRequires") : undefined}
+          onClick={() => void refreshDiscovery(s)}
+        >
+          <RefreshCwIcon className={refreshingId === s.id ? "animate-spin" : ""} /> {t("refreshDiscovery")}
+        </Button>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">MCP</h1>
+        <h1 className="font-semibold text-xl tracking-tight">MCP</h1>
         <p className="text-muted-foreground text-sm">{t("subtitle")}</p>
       </div>
+
+      {role !== undefined && !canWrite ? (
+        <Alert>
+          <AlertDescription>{t("readOnlyNotice")}</AlertDescription>
+        </Alert>
+      ) : null}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <button
           type="button"
           onClick={openAdd}
-          className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition"
+          disabled={!canWrite}
+          title={!canWrite ? t("writeRequires") : undefined}
+          className="text-foreground/70 border-foreground/70 hover:bg-muted/60 hover:shadow-sm flex min-h-[116px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed transition disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:shadow-none"
         >
           <PlusIcon className="size-6" />
           <span className="text-sm">{t("addCard")}</span>
         </button>
 
-        {servers.map((s) => (
-          <Card
-            key={s.id}
-            onClick={() => openEdit(s)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
-          >
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="shrink-0 uppercase">
-                  {s.transport}
-                </Badge>
-                {/* biome-ignore lint/a11y/noStaticElementInteractions: 부모 카드로의 클릭 전파만 차단하는 컨테이너다. 이 div 자체는 상호작용 요소가 아니고, 안쪽 Switch·삭제 버튼은 각각 키보드로 접근된다 */}
+        {servers.map((s) => {
+          const approval = approvalOf(s);
+          const drift = hasToolDrift(s);
+          return (
+            <Card
+              key={s.id}
+              onClick={() => openEdit(s)}
+              className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+            >
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <ServerIcon className="text-muted-foreground size-4 shrink-0" />
+                  <CardTitle className="truncate text-base">{s.name}</CardTitle>
+                  <Badge variant="outline" className="shrink-0 uppercase">
+                    {s.transport}
+                  </Badge>
+                  {/* biome-ignore lint/a11y/noStaticElementInteractions: 부모 카드로의 클릭 전파만 차단하는 컨테이너다. 이 div 자체는 상호작용 요소가 아니고, 안쪽 Switch·삭제 버튼은 각각 키보드로 접근된다 */}
+                  {/* biome-ignore lint/a11y/useKeyWithClickEvents: 위와 같이 클릭 전파 차단 전용이라 별도 키보드 핸들러가 필요 없다 */}
+                  <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                    <Switch
+                      checked={s.enabled}
+                      disabled={!canWrite || approval !== "approved"}
+                      onCheckedChange={() => toggleEnabled(s)}
+                      aria-label={t("enableAria")}
+                      title={approval !== "approved" ? t("enableBlockedHint") : undefined}
+                    />
+                    <Button
+                      size="icon"
+                      variant="outline"
+                      aria-label={t("deleteAria")}
+                      disabled={!canWrite}
+                      title={!canWrite ? t("writeRequires") : undefined}
+                      onClick={() => removeServer(s)}
+                    >
+                      <Trash2Icon className="text-destructive" />
+                    </Button>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <MCPApprovalBadge status={approval} />
+                  <MCPTrustBadge level={s.trust_level} />
+                  {drift ? <Badge variant="destructive">{t("driftBadge")}</Badge> : null}
+                  {s.insecure ? <Badge variant="destructive">{t("insecureBadge")}</Badge> : null}
+                </div>
+                <MCPTrustSummary server={s} />
+                <p className="text-muted-foreground text-sm">
+                  {s.tools && s.tools.length > 0 ? t("toolCount", { count: s.tools.length }) : t("noTools")}
+                </p>
+                {canWrite || (canApprove && approval === "pending") ? (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: 승인/새로 고침 버튼 영역의 클릭 전파만 차단하는 컨테이너다. 안쪽 버튼은 각각 키보드로 접근된다
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: 위와 같이 클릭 전파 차단 전용이라 별도 키보드 핸들러가 필요 없다
+                  <div onClick={(e) => e.stopPropagation()}>{renderActions(s)}</div>
+                ) : null}
+                {/* biome-ignore lint/a11y/noStaticElementInteractions: 체크박스 영역의 클릭 전파만 차단하는 컨테이너다. 이 div 자체는 상호작용 요소가 아니고, 안쪽 체크박스는 각각 키보드로 접근된다 */}
                 {/* biome-ignore lint/a11y/useKeyWithClickEvents: 위와 같이 클릭 전파 차단 전용이라 별도 키보드 핸들러가 필요 없다 */}
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label={t("enableAria")} />
-                  <Button size="icon" variant="outline" aria-label={t("deleteAria")} onClick={() => removeServer(s)}>
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
+                <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
+                  <span className="text-muted-foreground text-xs">{t("visibilityLabel")}</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-2">
+                    {agents.map((a) => (
+                      <label key={a.key} className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          checked={(visibility[s.id] ?? []).includes(a.id)}
+                          disabled={!canWrite}
+                          onCheckedChange={() => toggleVisibility(s.id, a.id, agentLabels.name(a))}
+                        />
+                        {agentLabels.name(a)}
+                      </label>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            </CardHeader>
-            <CardContent className="grid gap-3">
-              <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? t("toolCount", { count: s.tools.length }) : t("noTools")}
-              </p>
-              {/* biome-ignore lint/a11y/noStaticElementInteractions: 체크박스 영역의 클릭 전파만 차단하는 컨테이너다. 이 div 자체는 상호작용 요소가 아니고, 안쪽 체크박스는 각각 키보드로 접근된다 */}
-              {/* biome-ignore lint/a11y/useKeyWithClickEvents: 위와 같이 클릭 전파 차단 전용이라 별도 키보드 핸들러가 필요 없다 */}
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
-                <span className="text-muted-foreground text-xs">{t("visibilityLabel")}</span>
-                <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, agentLabels.name(a))}
-                      />
-                      {agentLabels.name(a)}
-                    </label>
-                  ))}
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
+              </CardContent>
+            </Card>
+          );
+        })}
       </div>
 
       <Sheet open={open} onOpenChange={setOpen}>
@@ -442,11 +641,31 @@ export default function MCPPage() {
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
+                <div className="pt-4">
+                  <MCPTrustSummary server={editing} status={sheetStatus} />
+                </div>
+                {statusError ? (
+                  <Alert variant="destructive" className="mt-3">
+                    <AlertDescription>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>{t("statusLoadFailed", { msg: statusError })}</span>
+                        <Button variant="outline" size="sm" onClick={() => void loadStatus(editing.id)}>
+                          {t("refresh")}
+                        </Button>
+                      </div>
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
                 {renderForm()}
-                <div className="flex gap-2 pt-2 pb-6">
-                  <Button onClick={saveForm} disabled={saving}>
+                <div className="flex flex-wrap gap-2 pt-2 pb-6">
+                  <Button
+                    onClick={saveForm}
+                    disabled={saving || !canWrite}
+                    title={!canWrite ? t("writeRequires") : undefined}
+                  >
                     {t("save")}
                   </Button>
+                  {renderActions(editing)}
                 </div>
               </TabsContent>
               <TabsContent value="tools" className="min-h-0 flex-1 overflow-y-auto">
@@ -457,7 +676,11 @@ export default function MCPPage() {
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
               {renderForm()}
               <div className="pt-2 pb-6">
-                <Button onClick={saveForm} disabled={saving}>
+                <Button
+                  onClick={saveForm}
+                  disabled={saving || !canWrite}
+                  title={!canWrite ? t("writeRequires") : undefined}
+                >
                   <PlusIcon /> {t("add")}
                 </Button>
               </div>
@@ -465,6 +688,46 @@ export default function MCPPage() {
           )}
         </SheetContent>
       </Sheet>
+
+      <AlertDialog
+        open={rejectTarget !== null}
+        onOpenChange={(next) => {
+          if (!next) setRejectTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("rejectConfirmTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("rejectConfirmDesc", { name: rejectTarget?.name ?? "" })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => rejectTarget && void decide(rejectTarget, "reject")}
+            >
+              {t("reject")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={insecureConfirmOpen} onOpenChange={setInsecureConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("insecureConfirmTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{t("insecureConfirmDesc")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => setF({ insecure: true })}>
+              {t("insecureConfirmAction")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

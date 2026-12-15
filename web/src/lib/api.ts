@@ -69,6 +69,7 @@ import type {
   LLMTask,
   LocalGateway,
   MCPServer,
+  MCPStatus,
   MCPTool,
   MissingSkill,
   ModelTokenStat,
@@ -1162,8 +1163,12 @@ export const api = {
 
   // ---- mcp ----
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),
-  saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number }>("/mcp", m),
+  // insecure=true 이면 백엔드가 confirm_insecure=true 를 함께 요구한다(위험 확인).
+  saveMcpServer: (m: Partial<MCPServer> & { confirm_insecure?: boolean }) => post<{ id: number }>("/mcp", m),
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
+  mcpStatus: (id: number) => get<MCPStatus>(`/mcp/${id}/status`),
+  approveMcpServer: (id: number) => post<{ ok: boolean }>(`/mcp/${id}/approve`, {}),
+  rejectMcpServer: (id: number) => post<{ ok: boolean }>(`/mcp/${id}/reject`, {}),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
   refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
 

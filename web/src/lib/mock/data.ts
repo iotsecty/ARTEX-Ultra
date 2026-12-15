@@ -3309,6 +3309,16 @@ export const mcpServers: MCPServer[] = [
     env: {},
     enabled: true,
     tools: ["host_info", "search", "dns_resolve"],
+    source: "https://github.com/shodan/mcp-server",
+    license: "Proprietary",
+    trust_level: "community",
+    approval_status: "approved",
+    approved_by: "ARTEX",
+    approved_at: "2026-08-18T10:24:00Z",
+    approval_note: "Reviewed the tool list; read-only lookup tools.",
+    // 故意让审批后的哈希与当前不一致，用于演示工具清单漂移（drift）。
+    tool_hash: "9f2c4a7d1e8b5c60a3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234",
+    approved_tool_hash: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
   },
   {
     id: 2,
@@ -3319,6 +3329,15 @@ export const mcpServers: MCPServer[] = [
     env: {},
     enabled: true,
     tools: ["browser_navigate", "browser_click", "browser_snapshot"],
+    source: "npm:@playwright/mcp",
+    license: "Apache-2.0",
+    trust_level: "verified",
+    approval_status: "pending",
+    approved_by: "",
+    approved_at: null,
+    approval_note: "",
+    tool_hash: "7c1e9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f0a2c4e6b8d0f1a3c5e",
+    approved_tool_hash: "",
   },
 ];
 
