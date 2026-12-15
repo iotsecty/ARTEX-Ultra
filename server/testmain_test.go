@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"testing"
@@ -46,4 +47,25 @@ func TestMain(m *testing.M) {
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
 	os.Exit(m.Run())
+}
+
+// newTestServer builds a Server whose background loops are stopped before the
+// test's temp directories and Manager are released. New derives its own
+// cancelable context, so Shutdown also works for tests that pass
+// context.Background(). Registering the stop here keeps the cleanup order
+// LIFO-correct: Shutdown -> per-test row cleanup -> Manager.Close -> TempDir
+// removal, so nothing writes into a directory that no longer exists.
+func newTestServer(t *testing.T, m *Manager, skillDir, dataDir, keyDir string) *Server {
+	t.Helper()
+	s := New(context.Background(), m, skillDir, dataDir, keyDir)
+	t.Cleanup(s.Shutdown)
+	return s
+}
+
+// cleanupManager closes m at test end. It is t.Cleanup (not defer) so it runs
+// after the cleanups registered later in the test, notably the row deletions
+// that need a live pool.
+func cleanupManager(t *testing.T, m *Manager) {
+	t.Helper()
+	t.Cleanup(func() { _ = m.Close() })
 }

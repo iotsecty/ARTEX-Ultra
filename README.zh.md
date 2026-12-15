@@ -56,7 +56,7 @@ ARTEX Ultra 保留上游的自主多智能体渗透引擎，在它外面加了�
 
 蜜罐识别已使用真实临时 PostgreSQL 16 和本机构建的 `embedui` 二进制完成运行验证：后端健康检查、管理员登录、鉴权资产登记、未授权请求返回 401、蜜罐资产返回 `high/pause` 且携带 `honeypot_product` 证据、普通 Nginx 资产不误报、内嵌「威胁情报」页面返回 200 均已通过。`/api/v1/security/lab/run-all` 的 19 个内置安全场景全部通过；`go vet ./...`、前端静态构建（33 个页面）及内部文档链接检查通过。
 
-当前不宣称 Go 全量测试全绿：`server` 聚合测试存在后台任务与 `TempDir` 清理竞争，6 个相关用例在本次代码和基线中单独运行均通过；蜜罐专项测试和实际 HTTP 冒烟均通过。该问题作为既有生命周期测试债务明确保留，不静默忽略。Docker 镜像完整构建及真实 ArtexPot 部署的端到端检测尚未验收；规则测试不会执行 ArtexPot。详见[蜜罐识别与验证边界](docs/security-evolution/10-honeypot-target-assessment.md#validation-boundary)。
+Go 测试在真实 PostgreSQL 上全绿：`go build ./...`、`go vet ./...`、`go test ./...` 以及 `db`、`server` 的 `-race` 子集均通过。唯一依赖环境的是 namespace 沙箱 canary：需要 `bwrap` 以及允许用户命名空间的主机（CI runner 具备）。`server` 聚合测试已不再有后台任务与 `TempDir` 的清理竞争：测试用 server 持有可取消的 context，`Shutdown` 会先等后台 goroutine 退出再释放数据目录与连接池，逐用例的数据库清理也改为在 `Manager.Close` 之前执行。每次启动都会执行的 `db/schema.sql` 新增两项测试：在已有数据的库上连续执行第二次，以及从上一发布版列结构升级。Docker 镜像完整构建及真实 ArtexPot 部署的端到端检测仍未验收；规则测试不会执行 ArtexPot。详见[蜜罐识别与验证边界](docs/security-evolution/10-honeypot-target-assessment.md#validation-boundary)。
 
 完整功能与英文说明见 [README.md](README.md)；安全演进设计见 [`docs/security-evolution/`](docs/security-evolution/)。
 

@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,10 +20,11 @@ func TestOutputLanguageCacheFollowsSettings(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	cleanupManager(t, m)
 	prev, hadPrev, _ := m.pg.GetSetting(settingOutputLanguage)
 	t.Cleanup(func() { config.CurrentLanguage = nil })
-	// defer (not t.Cleanup) so the restore runs before the deferred m.Close.
+	// deferred (not t.Cleanup), so the restore runs while the pool is still open:
+	// defers run before the cleanups registered above (Close is LIFO-last).
 	defer func() {
 		if hadPrev {
 			_ = m.pg.SetSetting(settingOutputLanguage, prev)
@@ -34,7 +34,7 @@ func TestOutputLanguageCacheFollowsSettings(t *testing.T) {
 	}()
 	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingOutputLanguage)
 
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := newTestServer(t, m, t.TempDir(), t.TempDir(), t.TempDir())
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)

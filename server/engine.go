@@ -309,6 +309,23 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Unlock()
 }
 
+// WaitTaskRoutines waits for every planner/worker/deadline goroutine to exit.
+// It is the shutdown companion of Run: the caller cancels the context Run was
+// given (so each taskRuntime ctx is cancelled) and then waits here, keeping the
+// task data directory and database open until the loops have stopped. It does
+// not unregister engine state; StopTask stays the teardown path for deletion.
+func (e *Engine) WaitTaskRoutines() {
+	e.runtimeMu.Lock()
+	runtimes := make([]*taskRuntime, 0, len(e.runtimes))
+	for _, rt := range e.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	e.runtimeMu.Unlock()
+	for _, rt := range runtimes {
+		rt.wg.Wait()
+	}
+}
+
 // cancelExec cancels a task's current per-task exec context (any in-flight
 // planner.Plan / worker.Execute), if present. Shared by Pause and the settle
 // sequence's hard-drain backstop.
